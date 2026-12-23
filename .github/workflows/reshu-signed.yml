@@ -1,0 +1,52 @@
+name: Reshu signed build (harness)
+# This repository holds no source. It exists so a public repository's free
+# GitHub runners can build a private repository. Nothing built here is ever
+# published publicly: the APK goes to the private repository's own release.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Ref in Srq1235234/Reshu-PDF-Reader to build"
+        required: true
+        default: "gate/0.3.28-fix"
+jobs:
+  signed-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out the private repository
+        uses: actions/checkout@v4
+        with:
+          repository: Srq1235234/Reshu-PDF-Reader
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+      - name: JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Signed gate (unit tests, signed release, signer pin)
+        env:
+          RESHU_SIGNING_KEYSTORE_BASE64: ${{ secrets.RESHU_SIGNING_KEYSTORE_BASE64 }}
+          RESHU_KEYSTORE_PASSWORD: ${{ secrets.RESHU_KEYSTORE_PASSWORD }}
+          RESHU_KEY_PASSWORD: ${{ secrets.RESHU_KEY_PASSWORD }}
+          PDF_ENFORCE_FREEZE: "0"
+        run: |
+          mkdir -p pdf-gate-reports pdf-apks
+          bash ci/pdf-build-signed.sh
+      - name: Publish the APK to the private repository's release
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          REF: ${{ inputs.ref }}
+          RUN: ${{ github.run_id }}
+        run: |
+          apk=$(ls pdf-apks/*.apk 2>/dev/null | head -1 || true)
+          if [ -z "$apk" ]; then echo "No APK produced; nothing to publish"; exit 1; fi
+          sha=$(sha256sum "$apk" | cut -d' ' -f1)
+          tag="harness-${RUN}"
+          gh release create "$tag" "$apk" \
+            --repo Srq1235234/Reshu-PDF-Reader \
+            --draft \
+            --title "Harness build ${RUN} (${REF})" \
+            --notes "Built by the public harness from ${REF}. APK SHA-256: ${sha}."
