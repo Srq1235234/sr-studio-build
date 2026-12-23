@@ -1,7 +1,9 @@
 name: Reshu signed build (harness)
-# This repository holds no source. It exists so a public repository's free
-# GitHub runners can build a private repository. Nothing built here is ever
-# published publicly: the APK goes to the private repository's own release.
+# This repository holds no source and must never hold anything derived from
+# the private source: no artifacts, no caches, no mapping files, no logs that
+# print source or keys. The build output goes to the private repository's own
+# draft release, and the step "Leave nothing behind" deletes any artifact that
+# appears here anyway. That deletion is deliberate, not tidying.
 on:
   workflow_dispatch:
     inputs:
@@ -9,6 +11,9 @@ on:
         description: "Ref in Srq1235234/Reshu-PDF-Reader to build"
         required: true
         default: "gate/0.3.28-fix"
+permissions:
+  contents: read
+  actions: write
 jobs:
   signed-build:
     runs-on: ubuntu-24.04
@@ -50,3 +55,18 @@ jobs:
             --draft \
             --title "Harness build ${RUN} (${REF})" \
             --notes "Built by the public harness from ${REF}. APK SHA-256: ${sha}."
+      - name: Leave nothing behind (deliberate)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set +e
+          # Delete any artifact this run created, whatever its name.
+          for id in $(gh api "/repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/artifacts" --jq '.artifacts[].id'); do
+            gh api -X DELETE "/repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/artifacts/${id}" && echo "deleted artifact ${id}"
+          done
+          # Remove the build output from the runner before the job ends.
+          rm -rf pdf-apks pdf-gate-reports
+          echo "remaining artifacts:"
+          gh api "/repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/artifacts" --jq '.total_count'
