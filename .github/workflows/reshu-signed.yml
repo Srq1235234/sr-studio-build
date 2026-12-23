@@ -1,9 +1,13 @@
 name: Reshu signed build (harness)
-# This repository holds no source and must never hold anything derived from
-# the private source: no artifacts, no caches, no mapping files, no logs that
-# print source or keys. The build output goes to the private repository's own
-# draft release, and the step "Leave nothing behind" deletes any artifact that
-# appears here anyway. That deletion is deliberate, not tidying.
+# This repository holds no source. It exists so a public repository's free
+# GitHub runners can build a private repository. Nothing derived from the
+# private source may appear in this repository's files, artifacts or logs:
+# - no artifact is ever uploaded here; any artifact that appears is deleted
+# - no cache step is used
+# - every build step writes its full output to a file on the runner and echoes
+#   only the step name, a pass or fail line, and the final APK's SHA-256
+# - a failing step's full output goes to the PRIVATE repository as a draft
+#   release attachment, never into this public log
 on:
   workflow_dispatch:
     inputs:
@@ -30,15 +34,22 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - name: Signed gate (unit tests, signed release, signer pin)
+      - name: Signed gate
         env:
           RESHU_SIGNING_KEYSTORE_BASE64: ${{ secrets.RESHU_SIGNING_KEYSTORE_BASE64 }}
           RESHU_KEYSTORE_PASSWORD: ${{ secrets.RESHU_KEYSTORE_PASSWORD }}
           RESHU_KEY_PASSWORD: ${{ secrets.RESHU_KEY_PASSWORD }}
           PDF_ENFORCE_FREEZE: "0"
         run: |
+          set -o pipefail
           mkdir -p pdf-gate-reports pdf-apks
-          bash ci/pdf-build-signed.sh
+          if bash ci/pdf-build-signed.sh > /tmp/gate.log 2>&1; then
+            echo "PASS: signed gate"
+          else
+            echo "FAILED: signed gate (full output attached to the private repository, not printed here)"
+            cp /tmp/gate.log pdf-gate-reports/build.log
+            exit 1
+          fi
       - name: Publish the APK to the private repository's release
         if: success()
         env:
@@ -46,15 +57,36 @@ jobs:
           REF: ${{ inputs.ref }}
           RUN: ${{ github.run_id }}
         run: |
+          set -o pipefail
           apk=$(ls pdf-apks/*.apk 2>/dev/null | head -1 || true)
-          if [ -z "$apk" ]; then echo "No APK produced; nothing to publish"; exit 1; fi
+          if [ -z "$apk" ]; then echo "FAILED: no APK produced"; exit 1; fi
           sha=$(sha256sum "$apk" | cut -d' ' -f1)
-          tag="harness-${RUN}"
-          gh release create "$tag" "$apk" \
-            --repo Srq1235234/Reshu-PDF-Reader \
-            --draft \
-            --title "Harness build ${RUN} (${REF})" \
-            --notes "Built by the public harness from ${REF}. APK SHA-256: ${sha}."
+          if gh release create "harness-${RUN}" "$apk" \
+               --repo Srq1235234/Reshu-PDF-Reader \
+               --draft \
+               --title "Harness build ${RUN} (${REF})" \
+               --notes "Built by the public harness from ${REF}. APK SHA-256: ${sha}." > /tmp/rel.log 2>&1; then
+            echo "PASS: APK published to the private draft release"
+            echo "APK SHA-256: ${sha}"
+          else
+            echo "FAILED: release upload (output attached privately)"
+            cp /tmp/rel.log pdf-gate-reports/release.log
+            exit 1
+          fi
+      - name: Attach failure output to the private repository
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          RUN: ${{ github.run_id }}
+        run: |
+          set -o pipefail
+          files=$(ls pdf-gate-reports/*.log 2>/dev/null || true)
+          if [ -z "$files" ]; then echo "no captured output to attach"; exit 0; fi
+          gh release create "harness-log-${RUN}" $files \
+            --repo Srq1235234/Reshu-PDF-Reader --draft \
+            --title "Harness failure output ${RUN}" \
+            --notes "Full build output for the failed harness run. Kept private deliberately." > /dev/null 2>&1 || echo "attach failed"
+          echo "failure output stored in the private repository"
       - name: Leave nothing behind (deliberate)
         if: always()
         env:
@@ -62,11 +94,8 @@ jobs:
           RUN_ID: ${{ github.run_id }}
         run: |
           set +e
-          # Delete any artifact this run created, whatever its name.
           for id in $(gh api "/repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/artifacts" --jq '.artifacts[].id'); do
             gh api -X DELETE "/repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/artifacts/${id}" && echo "deleted artifact ${id}"
           done
-          # Remove the build output from the runner before the job ends.
-          rm -rf pdf-apks pdf-gate-reports
-          echo "remaining artifacts:"
-          gh api "/repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/artifacts" --jq '.total_count'
+          rm -rf pdf-apks pdf-gate-reports /tmp/gate.log /tmp/rel.log
+          echo "public artifacts remaining: $(gh api "/repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/artifacts" --jq '.total_count')"
