@@ -206,6 +206,16 @@ jobs:
           adb shell am start -n com.srqstudio.reshupdfreader/.HomeActivity > /dev/null || { echo "FAILED: the app would not start on the reduced-motion pass"; exit 1; }
           sleep 2; shoot "06-reduced-motion-2.0s"
           adb shell settings put global animator_duration_scale 1
+          echo "== the app's own event log, so the intro lines can be read without his phone"
+          adb root > /dev/null 2>&1 || true
+          sleep 2
+          adb shell cat /data/data/com.srqstudio.reshupdfreader/files/reshu_events.txt > shots/reshu_events.txt 2>/dev/null || true
+          if [ -s shots/reshu_events.txt ]; then
+            echo "event log captured: $(wc -l < shots/reshu_events.txt) lines"
+            grep -a "^.*Intro:" shots/reshu_events.txt | tail -20 || true
+          else
+            echo "no event log was produced on this run"
+          fi
           adb emu kill > /dev/null 2>&1 || true
           git fetch -q origin "+refs/heads/harness/apk-${RUN}:refs/remotes/origin/harness/apk-${RUN}" || { echo "FAILED: could not fetch harness/apk-${RUN} to base the stills branch on"; exit 1; }
           base=$(git rev-parse "refs/remotes/origin/harness/apk-${RUN}^")
