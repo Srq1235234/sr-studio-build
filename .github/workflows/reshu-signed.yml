@@ -127,6 +127,66 @@ jobs:
               commit -q -m "harness failure output ${RUN}"
           git push origin "$branch" 2>&1 | tail -4
           echo "PUSHED: branch ${branch} in ${PRIVATE_REPO}"
+      - name: Emulator stills of the intro (private handover, no artifacts)
+        if: success()
+        env:
+          RUN: ${{ github.run_id }}
+        run: |
+          set -o pipefail
+          apk=$(ls pdf-apks/*.apk 2>/dev/null | head -1)
+          if [ -z "$apk" ]; then echo "SKIPPED: no APK to install"; exit 0; fi
+          if [ ! -e /dev/kvm ]; then echo "SKIPPED: no KVM on this runner, an emulator here would be too slow to be honest"; exit 0; fi
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+          echo "KVM present; sdk at $ANDROID_HOME"
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager --install "system-images;android-34;google_apis;x86_64" >/dev/null
+          echo no | avdmanager create avd -n small -k "system-images;android-34;google_apis;x86_64" --force >/dev/null
+          cfg="$HOME/.android/avd/small.avd/config.ini"
+          printf 'hw.lcd.width=720\nhw.lcd.height=1280\nhw.lcd.density=320\nhw.ramSize=2048\nhw.keyboard=yes\n' >> "$cfg"
+          nohup emulator -avd small -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot -accel on >/tmp/emu.log 2>&1 &
+          adb wait-for-device
+          booted=0
+          for i in $(seq 1 90); do
+            if [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; then booted=1; break; fi
+            sleep 2
+          done
+          if [ "$booted" != "1" ]; then echo "FAILED: emulator did not boot"; tail -20 /tmp/emu.log; exit 1; fi
+          echo "screen: $(adb shell wm size | tr -d '\r') density: $(adb shell wm density | tr -d '\r')"
+          adb install -r "$apk" | tail -2
+          mkdir -p shots
+          shoot() { adb exec-out screencap -p > "shots/$1.png"; echo "captured $1"; }
+          adb shell settings put global window_animation_scale 1
+          adb shell settings put global transition_animation_scale 1
+          adb shell settings put global animator_duration_scale 1
+          adb shell am force-stop com.srqstudio.reshupdfreader
+          adb shell am start -n com.srqstudio.reshupdfreader/.HomeActivity >/dev/null
+          sleep 1; shoot "01-at-1.0s"
+          sleep 2; shoot "02-at-3.0s"
+          sleep 2; shoot "03-at-5.0s"
+          sleep 2.5; shoot "04-at-7.5s"
+          sleep 3; shoot "05-after"
+          adb shell settings put global animator_duration_scale 0
+          adb shell am force-stop com.srqstudio.reshupdfreader
+          adb shell am start -n com.srqstudio.reshupdfreader/.HomeActivity >/dev/null
+          sleep 2; shoot "06-reduced-motion-2.0s"
+          adb shell settings put global animator_duration_scale 1
+          adb emu kill >/dev/null 2>&1 || true
+          base=$(git rev-parse "harness/apk-${RUN}^")
+          git checkout -q -B "harness/shots-${RUN}" "$base"
+          mkdir -p harness-out/shots
+          cp shots/*.png harness-out/shots/
+          ( cd harness-out/shots && sha256sum *.png > SHA256SUMS )
+          git add -f harness-out/shots
+          if git diff --cached --name-only | grep -qv '^harness-out/'; then
+            echo "FAILED: staged paths outside harness-out, refusing to push"
+            git diff --cached --name-only | grep -v '^harness-out/'
+            exit 1
+          fi
+          git -c user.name=harness -c user.email=harness@users.noreply.github.com commit -q -m "harness stills ${RUN}: intro captures"
+          git push origin "harness/shots-${RUN}" 2>&1 | tail -4
+          echo "PUSHED: branch harness/shots-${RUN}"
       - name: Leave nothing behind (deliberate)
         if: always()
         env:
