@@ -84,3 +84,58 @@ jobs:
             echo "APK bytes: $size"
             echo "APK SHA-256: $sha"
             if [ "$size" -gt "$APK_LIMIT_BYTES" ]; then
+              echo "SKIPPED: $name is over 90 MB, too large for the private git handoff"
+            else
+              keep+=("$apk")
+            fi
+          done
+          if [ ${#keep[@]} -eq 0 ]; then echo "SKIPPED: nothing within the size cap was published"; exit 0; fi
+          branch="harness/apk-${RUN}"
+          git checkout -q -b "$branch"
+          mkdir -p harness-out
+          cp "${keep[@]}" harness-out/
+          ( cd harness-out && sha256sum *.apk > SHA256SUMS )
+          git add -f harness-out
+          if git diff --cached --name-only | grep -qv '^harness-out/'; then
+            echo "FAILED: staged paths outside harness-out, refusing to push"
+            git diff --cached --name-only | grep -v '^harness-out/'
+            exit 1
+          fi
+          git -c user.name=harness -c user.email=harness@users.noreply.github.com \
+              commit -q -m "harness build ${RUN}: ${#keep[@]} APK(s)"
+          git push origin "$branch" 2>&1 | tail -4
+          echo "PUSHED: branch ${branch} in ${PRIVATE_REPO}"
+      - name: Hand the failure output to the private repository over SSH
+        if: failure()
+        env:
+          RUN: ${{ github.run_id }}
+        run: |
+          set -o pipefail
+          files=$(ls pdf-gate-reports/*.log 2>/dev/null || true)
+          if [ -z "$files" ]; then echo "no captured output to hand over"; exit 0; fi
+          branch="harness/log-${RUN}"
+          git checkout -q -b "$branch"
+          mkdir -p harness-out
+          cp $files harness-out/
+          git add -f harness-out
+          if git diff --cached --name-only | grep -qv '^harness-out/'; then
+            echo "FAILED: staged paths outside harness-out, refusing to push"
+            git diff --cached --name-only | grep -v '^harness-out/'
+            exit 1
+          fi
+          git -c user.name=harness -c user.email=harness@users.noreply.github.com \
+              commit -q -m "harness failure output ${RUN}"
+          git push origin "$branch" 2>&1 | tail -4
+          echo "PUSHED: branch ${branch} in ${PRIVATE_REPO}"
+      - name: Leave nothing behind (deliberate)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set +e
+          for id in $(gh api "/repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/artifacts" --jq '.artifacts[].id'); do
+            gh api -X DELETE "/repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/artifacts/${id}" && echo "deleted artifact ${id}"
+          done
+          rm -rf pdf-apks pdf-gate-reports /tmp/gate.log
+          echo "public artifacts remaining: $(gh api "/repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/artifacts" --jq '.total_count')"
