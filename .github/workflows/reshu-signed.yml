@@ -129,6 +129,7 @@ jobs:
           echo "PUSHED: branch ${branch} in ${PRIVATE_REPO}"
       - name: Emulator stills of the intro (private handover, no artifacts)
         if: success()
+        continue-on-error: true
         env:
           RUN: ${{ github.run_id }}
         run: |
@@ -151,7 +152,11 @@ jobs:
           echo "KVM present; sdk at $ANDROID_HOME"
           echo "avd homes: ANDROID_AVD_HOME=${ANDROID_AVD_HOME:-unset} ANDROID_USER_HOME=${ANDROID_USER_HOME:-unset} HOME=$HOME"
           sdkmanager --version || { echo "FAILED: sdkmanager did not run; PATH=$PATH"; exit 1; }
-          yes | sdkmanager --licenses > /tmp/licenses.log 2>&1; echo "licenses exit $?"; tail -3 /tmp/licenses.log || true
+          set +o pipefail
+          yes 2>/dev/null | sdkmanager --licenses > /tmp/licenses.log 2>&1
+          echo "licenses exit $?"
+          set -o pipefail
+          tail -3 /tmp/licenses.log || true
           echo "== installing the android-34 x86_64 system image"
           sdkmanager --install "system-images;android-34;google_apis;x86_64" > /tmp/sdk-install.log 2>&1
           rc=$?; tail -5 /tmp/sdk-install.log
