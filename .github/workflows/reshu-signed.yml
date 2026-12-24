@@ -1,0 +1,86 @@
+name: Reshu signed build (harness)
+# This repository holds no source. It exists so a public repository's free
+# GitHub runners can build a private repository. Nothing derived from the
+# private source may appear in this repository's files, artifacts or logs:
+# - no artifact is ever uploaded here; any artifact that appears is deleted
+# - no cache step is used
+# - every build step writes its full output to a file on the runner and echoes
+#   only the step name, a pass or fail line, and each APK's name, size and SHA-256
+# The private repository is reached in both directions with one credential: the
+# read/write deploy key held in PRIVATE_REPO_SSH_KEY. There is no token here.
+# Results leave this run as a commit on a throwaway branch in the private
+# repository (harness/apk-<run> for builds, harness/log-<run> for a failure),
+# never as an artifact or a release in this public repository.
+# Two APKs are handed over when the tree produces two: the release build and the
+# test build, which is a separate app under applicationId .test.
+# Actions are pinned to full commit SHAs; the repository requires it.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Ref in Srq1235234/Reshu-PDF-Reader to build"
+        required: true
+        default: "gate/testkey"
+permissions:
+  contents: read
+  actions: write
+env:
+  PRIVATE_REPO: Srq1235234/Reshu-PDF-Reader
+  APK_LIMIT_BYTES: "94371840"
+jobs:
+  signed-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out the private repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: Srq1235234/Reshu-PDF-Reader
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.PRIVATE_REPO_SSH_KEY }}
+          persist-credentials: true
+      - name: JDK 17
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Signed gate
+        env:
+          RESHU_SIGNING_KEYSTORE_BASE64: ${{ secrets.RESHU_SIGNING_KEYSTORE_BASE64 }}
+          RESHU_KEYSTORE_PASSWORD: ${{ secrets.RESHU_KEYSTORE_PASSWORD }}
+          RESHU_KEY_PASSWORD: ${{ secrets.RESHU_KEY_PASSWORD }}
+          RESHU_TEST_KEYSTORE_BASE64: ${{ secrets.RESHU_TEST_KEYSTORE_BASE64 }}
+          RESHU_TEST_KEYSTORE_PASSWORD: ${{ secrets.RESHU_TEST_KEYSTORE_PASSWORD }}
+          RESHU_TEST_KEY_PASSWORD: ${{ secrets.RESHU_TEST_KEY_PASSWORD }}
+          PDF_ENFORCE_FREEZE: "0"
+        run: |
+          set -o pipefail
+          mkdir -p pdf-gate-reports pdf-apks
+          if bash ci/pdf-build-signed.sh > /tmp/gate.log 2>&1; then
+            echo "PASS: signed gate"
+          else
+            echo "FAILED: signed gate (full output pushed to the private repository, not printed here)"
+            # Keep the build script's own detailed log and hand over the script's
+            # short stdout beside it, so a failure carries the real compiler line
+            # instead of replacing it with two lines of progress output.
+            cp /tmp/gate.log pdf-gate-reports/gate-stdout.log
+            exit 1
+          fi
+      - name: Hand the APKs to the private repository over SSH
+        if: success()
+        env:
+          RUN: ${{ github.run_id }}
+        run: |
+          set -o pipefail
+          shopt -s nullglob
+          apks=(pdf-apks/*.apk)
+          if [ ${#apks[@]} -eq 0 ]; then echo "FAILED: no APK produced"; exit 1; fi
+          keep=()
+          for apk in "${apks[@]}"; do
+            name=$(basename "$apk")
+            size=$(stat -c%s "$apk")
+            sha=$(sha256sum "$apk" | cut -d' ' -f1)
+            echo "APK name: $name"
+            echo "APK bytes: $size"
+            echo "APK SHA-256: $sha"
+            if [ "$size" -gt "$APK_LIMIT_BYTES" ]; then
