@@ -133,7 +133,8 @@ jobs:
         env:
           RUN: ${{ github.run_id }}
         run: |
-          set -o pipefail
+          set +e
+          fail() { echo "FAILED: $*"; exit 1; }
           echo "emulator step: looking for the APK to install"
           shopt -s nullglob
           arm=(pdf-apks/*arm64*.apk)
@@ -143,44 +144,54 @@ jobs:
           if [ ${#arm[@]} -gt 0 ]; then apk="${arm[0]}"
           elif [ ${#every[@]} -gt 0 ]; then apk="${every[0]}"
           fi
-          if [ -z "$apk" ]; then echo "FAILED: no APK was built to install"; ls -l pdf-apks 2>/dev/null || true; exit 1; fi
+          [ -n "$apk" ] || fail "no APK was built to install"
           echo "emulator step: installing $apk"
           if [ ! -e /dev/kvm ]; then echo "SKIPPED: no KVM on this runner, an emulator here would be too slow to be honest"; exit 0; fi
           export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           export ANDROID_SDK_ROOT="$ANDROID_HOME"
           export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
           echo "KVM present; sdk at $ANDROID_HOME"
-          echo "avd homes: ANDROID_AVD_HOME=${ANDROID_AVD_HOME:-unset} ANDROID_USER_HOME=${ANDROID_USER_HOME:-unset} HOME=$HOME"
-          sdkmanager --version || { echo "FAILED: sdkmanager did not run; PATH=$PATH"; exit 1; }
-          set +o pipefail
+          sdkmanager --version
+          [ $? -eq 0 ] || fail "sdkmanager did not run from $PATH"
           yes 2>/dev/null | sdkmanager --licenses > /tmp/licenses.log 2>&1
           echo "licenses exit $?"
-          set -o pipefail
-          tail -3 /tmp/licenses.log || true
+          tail -2 /tmp/licenses.log
           echo "== installing the android-34 x86_64 system image"
           sdkmanager --install "system-images;android-34;google_apis;x86_64" > /tmp/sdk-install.log 2>&1
-          rc=$?; tail -5 /tmp/sdk-install.log
-          if [ "$rc" != "0" ]; then echo "FAILED: sdkmanager --install exited $rc"; exit 1; fi
+          rc=$?
+          tail -3 /tmp/sdk-install.log
+          [ "$rc" -eq 0 ] || fail "sdkmanager --install exited $rc"
           echo "== creating the AVD"
           echo no | avdmanager create avd -n small -k "system-images;android-34;google_apis;x86_64" --force > /tmp/avd-create.log 2>&1
-          rc=$?; tail -20 /tmp/avd-create.log
-          if [ "$rc" != "0" ]; then echo "FAILED: avdmanager create avd exited $rc"; exit 1; fi
-          echo "== avdmanager list avd"
-          avdmanager list avd > /tmp/avd-list.log 2>&1; tail -20 /tmp/avd-list.log
-          cfg=$(find "$HOME/.android" "${ANDROID_AVD_HOME:-/nonexistent}" "${ANDROID_USER_HOME:-/nonexistent}" "$ANDROID_HOME" -maxdepth 7 -type f -name config.ini -path '*small.avd*' 2>/dev/null | head -1)
+          rc=$?
+          tail -10 /tmp/avd-create.log
+          [ "$rc" -eq 0 ] || fail "avdmanager create avd exited $rc"
+          avdmanager list avd > /tmp/avd-list.log 2>&1
+          tail -12 /tmp/avd-list.log
+          avd_path=$(sed -n 's/^ *Path: //p' /tmp/avd-list.log | head -1)
+          echo "AVD path reported by avdmanager: ${avd_path:-none}"
+          cfg=""
+          for base in "$avd_path" "$HOME/.android/avd" "$HOME/.config/.android/avd" "$ANDROID_AVD_HOME" "$ANDROID_USER_HOME"; do
+            [ -n "$base" ] || continue
+            if [ -f "$base/small.avd/config.ini" ]; then cfg="$base/small.avd/config.ini"; break; fi
+            if [ -f "$base/config.ini" ]; then cfg="$base/config.ini"; break; fi
+          done
           if [ -z "$cfg" ]; then
-            echo "FAILED: avdmanager reported success but no small.avd/config.ini exists in the places an AVD can live"
-            find / -maxdepth 8 -type d -name 'small.avd' 2>/dev/null | head -5 || true
-            exit 1
+            echo "no config.ini in the usual places; searching HOME"
+            cfg=$(find "$HOME" -maxdepth 8 -name config.ini -path '*small.avd*' 2>/dev/null | head -1)
           fi
+          [ -n "$cfg" ] || fail "no small.avd/config.ini anywhere under HOME"
           echo "AVD config: $cfg"
+          export ANDROID_AVD_HOME="$(dirname "$(dirname "$cfg")")"
+          echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME"
           if ! grep -q '^hw.lcd.width=720' "$cfg"; then
             printf 'hw.lcd.width=720\nhw.lcd.height=1280\nhw.lcd.density=320\nhw.ramSize=2048\nhw.keyboard=yes\n' >> "$cfg"
           fi
-          grep -E '^(hw.lcd|hw.ramSize|hw.keyboard)' "$cfg" || { echo "FAILED: the AVD config does not carry the 720x1280 / 320dpi settings"; exit 1; }
+          grep -E '^(hw.lcd|hw.ramSize|hw.keyboard)' "$cfg"
+          [ $? -eq 0 ] || fail "the AVD config does not carry the 720x1280 / 320dpi settings"
           echo "== emulator -list-avds"
-          emulator -list-avds || { echo "FAILED: emulator -list-avds exited $?"; exit 1; }
-          if ! emulator -list-avds | grep -qx small; then echo "FAILED: avdmanager made an AVD but the emulator does not list it"; exit 1; fi
+          emulator -list-avds
+          emulator -list-avds | grep -qx small || fail "the emulator does not list the AVD"
           nohup emulator -avd small -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot -accel on > /tmp/emu.log 2>&1 &
           timeout 300 adb wait-for-device || { echo "FAILED: adb never saw a device"; tail -30 /tmp/emu.log; exit 1; }
           booted=0
@@ -192,15 +203,16 @@ jobs:
           echo "screen: $(adb shell wm size | tr -d '\r') density: $(adb shell wm density | tr -d '\r')"
           echo "APK to install: $apk sha256 $(sha256sum "$apk" | cut -d' ' -f1)"
           adb install -r "$apk" > /tmp/install.log 2>&1
-          rc=$?; tail -3 /tmp/install.log
-          if [ "$rc" != "0" ]; then echo "FAILED: adb install exited $rc"; exit 1; fi
+          rc=$?
+          tail -3 /tmp/install.log
+          [ "$rc" -eq 0 ] || fail "adb install exited $rc"
           mkdir -p shots
           shoot() { adb exec-out screencap -p > "shots/$1.png"; echo "captured $1 ($(stat -c%s "shots/$1.png") bytes)"; }
           adb shell settings put global window_animation_scale 1
           adb shell settings put global transition_animation_scale 1
           adb shell settings put global animator_duration_scale 1
           adb shell am force-stop com.srqstudio.reshupdfreader
-          adb shell am start -n com.srqstudio.reshupdfreader/.HomeActivity > /dev/null || { echo "FAILED: the app would not start"; exit 1; }
+          adb shell am start -n com.srqstudio.reshupdfreader/.HomeActivity > /dev/null || fail "the app would not start"
           sleep 1; shoot "01-at-1.0s"
           sleep 2; shoot "02-at-3.0s"
           sleep 2; shoot "03-at-5.0s"
@@ -208,26 +220,27 @@ jobs:
           sleep 3; shoot "05-after"
           adb shell settings put global animator_duration_scale 0
           adb shell am force-stop com.srqstudio.reshupdfreader
-          adb shell am start -n com.srqstudio.reshupdfreader/.HomeActivity > /dev/null || { echo "FAILED: the app would not start on the reduced-motion pass"; exit 1; }
+          adb shell am start -n com.srqstudio.reshupdfreader/.HomeActivity > /dev/null || fail "the app would not start on the reduced-motion pass"
           sleep 2; shoot "06-reduced-motion-2.0s"
           adb shell settings put global animator_duration_scale 1
           echo "== the app's own event log, so the intro lines can be read without his phone"
-          adb root > /dev/null 2>&1 || true
+          adb root > /dev/null 2>&1
           sleep 2
-          adb shell cat /data/data/com.srqstudio.reshupdfreader/files/reshu_events.txt > shots/reshu_events.txt 2>/dev/null || true
+          adb shell cat /data/data/com.srqstudio.reshupdfreader/files/reshu_events.txt > shots/reshu_events.txt 2>/dev/null
           if [ -s shots/reshu_events.txt ]; then
             echo "event log captured: $(wc -l < shots/reshu_events.txt) lines"
-            grep -a "^.*Intro:" shots/reshu_events.txt | tail -20 || true
+            grep -a "Intro:" shots/reshu_events.txt | tail -20
           else
             echo "no event log was produced on this run"
           fi
-          adb emu kill > /dev/null 2>&1 || true
-          git fetch -q origin "+refs/heads/harness/apk-${RUN}:refs/remotes/origin/harness/apk-${RUN}" || { echo "FAILED: could not fetch harness/apk-${RUN} to base the stills branch on"; exit 1; }
-          base=$(git rev-parse "refs/remotes/origin/harness/apk-${RUN}^")
-          git checkout -q -B "harness/shots-${RUN}" "$base"
+          adb emu kill > /dev/null 2>&1
+          git fetch -q origin "+refs/heads/harness/apk-${RUN}:refs/remotes/origin/harness/apk-${RUN}" || fail "could not fetch harness/apk-${RUN} to base the stills branch on"
+          base=$(git rev-parse "refs/remotes/origin/harness/apk-${RUN}^") || fail "could not resolve the build commit"
+          git checkout -q -B "harness/shots-${RUN}" "$base" || fail "could not check out the stills branch"
           mkdir -p harness-out/shots
           cp shots/*.png harness-out/shots/
           ( cd harness-out/shots && sha256sum *.png > SHA256SUMS )
+          [ -s shots/reshu_events.txt ] && cp shots/reshu_events.txt harness-out/shots/
           git add -f harness-out/shots
           if git diff --cached --name-only | grep -qv '^harness-out/'; then
             echo "FAILED: staged paths outside harness-out, refusing to push"
