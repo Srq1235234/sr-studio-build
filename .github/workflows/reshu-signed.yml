@@ -133,35 +133,61 @@ jobs:
           RUN: ${{ github.run_id }}
         run: |
           set -o pipefail
-          apk=$(ls pdf-apks/*.apk 2>/dev/null | head -1)
-          if [ -z "$apk" ]; then echo "SKIPPED: no APK to install"; exit 0; fi
+          apk=$(ls pdf-apks/*arm64*.apk 2>/dev/null | head -1)
+          if [ -z "$apk" ]; then apk=$(ls pdf-apks/*.apk 2>/dev/null | head -1); fi
+          if [ -z "$apk" ]; then echo "FAILED: no APK was built to install"; ls -l pdf-apks 2>/dev/null || true; exit 1; fi
           if [ ! -e /dev/kvm ]; then echo "SKIPPED: no KVM on this runner, an emulator here would be too slow to be honest"; exit 0; fi
           export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           export ANDROID_SDK_ROOT="$ANDROID_HOME"
           export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
           echo "KVM present; sdk at $ANDROID_HOME"
-          yes | sdkmanager --licenses >/dev/null 2>&1 || true
-          sdkmanager --install "system-images;android-34;google_apis;x86_64" >/dev/null
-          echo no | avdmanager create avd -n small -k "system-images;android-34;google_apis;x86_64" --force >/dev/null
-          cfg="$HOME/.android/avd/small.avd/config.ini"
-          printf 'hw.lcd.width=720\nhw.lcd.height=1280\nhw.lcd.density=320\nhw.ramSize=2048\nhw.keyboard=yes\n' >> "$cfg"
-          nohup emulator -avd small -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot -accel on >/tmp/emu.log 2>&1 &
-          adb wait-for-device
+          echo "avd homes: ANDROID_AVD_HOME=${ANDROID_AVD_HOME:-unset} ANDROID_USER_HOME=${ANDROID_USER_HOME:-unset} HOME=$HOME"
+          sdkmanager --version || { echo "FAILED: sdkmanager did not run; PATH=$PATH"; exit 1; }
+          yes | sdkmanager --licenses > /tmp/licenses.log 2>&1; echo "licenses exit $?"; tail -3 /tmp/licenses.log || true
+          echo "== installing the android-34 x86_64 system image"
+          sdkmanager --install "system-images;android-34;google_apis;x86_64" > /tmp/sdk-install.log 2>&1
+          rc=$?; tail -5 /tmp/sdk-install.log
+          if [ "$rc" != "0" ]; then echo "FAILED: sdkmanager --install exited $rc"; exit 1; fi
+          echo "== creating the AVD"
+          echo no | avdmanager create avd -n small -k "system-images;android-34;google_apis;x86_64" --force > /tmp/avd-create.log 2>&1
+          rc=$?; tail -20 /tmp/avd-create.log
+          if [ "$rc" != "0" ]; then echo "FAILED: avdmanager create avd exited $rc"; exit 1; fi
+          echo "== avdmanager list avd"
+          avdmanager list avd > /tmp/avd-list.log 2>&1; tail -20 /tmp/avd-list.log
+          cfg=$(find "$HOME/.android" "${ANDROID_AVD_HOME:-/nonexistent}" "${ANDROID_USER_HOME:-/nonexistent}" "$ANDROID_HOME" -maxdepth 7 -type f -name config.ini -path '*small.avd*' 2>/dev/null | head -1)
+          if [ -z "$cfg" ]; then
+            echo "FAILED: avdmanager reported success but no small.avd/config.ini exists in the places an AVD can live"
+            find / -maxdepth 8 -type d -name 'small.avd' 2>/dev/null | head -5 || true
+            exit 1
+          fi
+          echo "AVD config: $cfg"
+          if ! grep -q '^hw.lcd.width=720' "$cfg"; then
+            printf 'hw.lcd.width=720\nhw.lcd.height=1280\nhw.lcd.density=320\nhw.ramSize=2048\nhw.keyboard=yes\n' >> "$cfg"
+          fi
+          grep -E '^(hw.lcd|hw.ramSize|hw.keyboard)' "$cfg" || { echo "FAILED: the AVD config does not carry the 720x1280 / 320dpi settings"; exit 1; }
+          echo "== emulator -list-avds"
+          emulator -list-avds || { echo "FAILED: emulator -list-avds exited $?"; exit 1; }
+          if ! emulator -list-avds | grep -qx small; then echo "FAILED: avdmanager made an AVD but the emulator does not list it"; exit 1; fi
+          nohup emulator -avd small -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot -accel on > /tmp/emu.log 2>&1 &
+          timeout 300 adb wait-for-device || { echo "FAILED: adb never saw a device"; tail -30 /tmp/emu.log; exit 1; }
           booted=0
           for i in $(seq 1 90); do
             if [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; then booted=1; break; fi
             sleep 2
           done
-          if [ "$booted" != "1" ]; then echo "FAILED: emulator did not boot"; tail -20 /tmp/emu.log; exit 1; fi
+          if [ "$booted" != "1" ]; then echo "FAILED: emulator did not boot"; tail -30 /tmp/emu.log; exit 1; fi
           echo "screen: $(adb shell wm size | tr -d '\r') density: $(adb shell wm density | tr -d '\r')"
-          adb install -r "$apk" | tail -2
+          echo "APK to install: $apk sha256 $(sha256sum "$apk" | cut -d' ' -f1)"
+          adb install -r "$apk" > /tmp/install.log 2>&1
+          rc=$?; tail -3 /tmp/install.log
+          if [ "$rc" != "0" ]; then echo "FAILED: adb install exited $rc"; exit 1; fi
           mkdir -p shots
-          shoot() { adb exec-out screencap -p > "shots/$1.png"; echo "captured $1"; }
+          shoot() { adb exec-out screencap -p > "shots/$1.png"; echo "captured $1 ($(stat -c%s "shots/$1.png") bytes)"; }
           adb shell settings put global window_animation_scale 1
           adb shell settings put global transition_animation_scale 1
           adb shell settings put global animator_duration_scale 1
           adb shell am force-stop com.srqstudio.reshupdfreader
-          adb shell am start -n com.srqstudio.reshupdfreader/.HomeActivity >/dev/null
+          adb shell am start -n com.srqstudio.reshupdfreader/.HomeActivity > /dev/null || { echo "FAILED: the app would not start"; exit 1; }
           sleep 1; shoot "01-at-1.0s"
           sleep 2; shoot "02-at-3.0s"
           sleep 2; shoot "03-at-5.0s"
@@ -169,11 +195,12 @@ jobs:
           sleep 3; shoot "05-after"
           adb shell settings put global animator_duration_scale 0
           adb shell am force-stop com.srqstudio.reshupdfreader
-          adb shell am start -n com.srqstudio.reshupdfreader/.HomeActivity >/dev/null
+          adb shell am start -n com.srqstudio.reshupdfreader/.HomeActivity > /dev/null || { echo "FAILED: the app would not start on the reduced-motion pass"; exit 1; }
           sleep 2; shoot "06-reduced-motion-2.0s"
           adb shell settings put global animator_duration_scale 1
-          adb emu kill >/dev/null 2>&1 || true
-          base=$(git rev-parse "harness/apk-${RUN}^")
+          adb emu kill > /dev/null 2>&1 || true
+          git fetch -q origin "+refs/heads/harness/apk-${RUN}:refs/remotes/origin/harness/apk-${RUN}" || { echo "FAILED: could not fetch harness/apk-${RUN} to base the stills branch on"; exit 1; }
+          base=$(git rev-parse "refs/remotes/origin/harness/apk-${RUN}^")
           git checkout -q -B "harness/shots-${RUN}" "$base"
           mkdir -p harness-out/shots
           cp shots/*.png harness-out/shots/
