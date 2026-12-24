@@ -133,9 +133,17 @@ jobs:
           RUN: ${{ github.run_id }}
         run: |
           set -o pipefail
-          apk=$(ls pdf-apks/*arm64*.apk 2>/dev/null | head -1)
-          if [ -z "$apk" ]; then apk=$(ls pdf-apks/*.apk 2>/dev/null | head -1); fi
+          echo "emulator step: looking for the APK to install"
+          shopt -s nullglob
+          arm=(pdf-apks/*arm64*.apk)
+          every=(pdf-apks/*.apk)
+          shopt -u nullglob
+          apk=""
+          if [ ${#arm[@]} -gt 0 ]; then apk="${arm[0]}"
+          elif [ ${#every[@]} -gt 0 ]; then apk="${every[0]}"
+          fi
           if [ -z "$apk" ]; then echo "FAILED: no APK was built to install"; ls -l pdf-apks 2>/dev/null || true; exit 1; fi
+          echo "emulator step: installing $apk"
           if [ ! -e /dev/kvm ]; then echo "SKIPPED: no KVM on this runner, an emulator here would be too slow to be honest"; exit 0; fi
           export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           export ANDROID_SDK_ROOT="$ANDROID_HOME"
