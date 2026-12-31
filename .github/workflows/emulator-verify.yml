@@ -82,68 +82,15 @@ jobs:
           [ "$booted" = "1" ] || { echo "FAILED: emulator did not boot"; tail -30 /tmp/emu.log; exit 1; }
           echo "booted: $(adb shell getprop ro.build.version.sdk | tr -d '\r') screen $(adb shell wm size | tr -d '\r')"
           # Root the shell before anything else. `adb root` restarts adbd and
-          # drops every open adb stream, which is what cut an earlier capture off
-          # after 17 seconds: the streaming logcat died with the daemon.
+          # drops every open adb stream, which cut an earlier capture off after
+          # 17 seconds: the streaming logcat died with the daemon.
           adb root > /dev/null 2>&1 || true
           adb wait-for-device
           sleep 3
-          echo "shell uid before install: $(adb shell id -u | tr -d '\r')"
+          echo "shell uid: $(adb shell id -u | tr -d '\r')"
           mkdir -p out/shots
-          adb install -r emu/app.apk > /tmp/install.log 2>&1 || { tail -5 /tmp/install.log; fail "adb install failed"; }
-          pkg="$PACKAGE"
-          svc=$(adb shell cmd package query-services --brief -a android.accessibilityservice.AccessibilityService 2>/dev/null | tr -d '\r' | grep "^$pkg/" | head -1)
-          if [ -z "$svc" ]; then
-            # An accessibility service is a Service: never take an Activity here,
-            # which is what a plain component grep returns first.
-            svc=$(adb shell dumpsys package "$pkg" | tr -d '\r' | grep -oE "$pkg/[A-Za-z0-9_.]*Service" | head -1)
-          fi
-          [ -n "$svc" ] || fail "no accessibility service component found for the package"
-          echo "accessibility component resolved: $(echo "$svc" | sed 's#.*/##')"
-          for perm in $(adb shell dumpsys package "$pkg" | tr -d '\r' | grep -oE 'android\.permission\.[A-Z_]+' | sort -u); do
-            adb shell pm grant "$pkg" "$perm" > /dev/null 2>&1 || true
-          done
-          # The service logs its first line from the moment it connects, so the
-          # buffer is cleared and the capture starts BEFORE it is enabled, and it
-          # runs for minutes: a state line can be 20 seconds apart.
-          adb logcat -c 2>/dev/null
-          adb logcat -v threadtime > out/logcat-full.txt 2>&1 &
-          LOGCAT_PID=$!
-          if [ -n "$TAG" ]; then adb logcat -v threadtime -s "$TAG" > out/logcat-tag.txt 2>&1 & fi
-          LOG_START=$(date +%s)
-          adb shell settings put secure enabled_accessibility_services "$svc"
-          adb shell settings put secure accessibility_enabled 1
-          # Never force-stop the package here: that marks it stopped and the
-          # system drops the accessibility service that was just enabled.
-          sleep 4
-          enabled=$(adb shell settings get secure enabled_accessibility_services | tr -d '\r')
-          case "$enabled" in
-            *"$svc"*) echo "PASS: the service is the enabled accessibility service" ;;
-            *) fail "the accessibility setting did not take" ;;
-          esac
-          bound=$(adb shell dumpsys accessibility | tr -d '\r' | grep -A1 'Bound services' | tail -1)
-          echo "bound services after enable: ${bound:-none}"
-          # Give the service time to write its own state lines before touching
-          # anything: its cadence is 4 seconds at first, then 20.
-          sleep 30
-          adb shell dumpsys accessibility > out/a11y-dumpsys-30s.txt 2>&1
-          adb shell settings get secure touch_exploration_granted_accessibility_services > out/settings-te-granted-before.txt 2>&1
-          adb shell settings list secure > out/settings-secure-all.txt 2>&1
-          adb shell dumpsys accessibility > out/a11y-dumpsys.txt 2>&1
-          adb shell dumpsys activity services "$pkg" > out/a11y-services.txt 2>&1
-          adb shell monkey -p "$pkg" -c android.intent.category.LAUNCHER 1 > /tmp/launch.log 2>&1 || fail "the app would not start"
-          sleep 5
-          adb exec-out screencap -p > out/shots/01-app-open.png
-          adb shell screenrecord --time-limit "${RECORD_SECONDS:-90}" --bit-rate 4000000 /sdcard/rec.mp4 > /tmp/rec.log 2>&1 &
-          REC_PID=$!
-          sleep 2
-          adb shell am start -a android.settings.SETTINGS > /dev/null 2>&1
-          sleep 3
-          adb exec-out screencap -p > out/shots/02-settings-open.png
           size=$(adb shell wm size | tr -d '\r' | sed 's/.*: //')
           w=${size%x*}; h=${size#*x}
-          # Gestures are injected as raw multitouch events. `adb shell input
-          # swipe` is not enough here: with touch exploration on, the system
-          # turns those into hover events and the service never sees a gesture.
           cat > /tmp/gest.py <<'PY'
           import subprocess, sys, re
           mode = sys.argv[1]
@@ -191,10 +138,19 @@ jobs:
               for i in range(1, 21):
                   move(0, int(x0 + (x1 - x0) * i / 20), y); sync(); L.append('sleep 0.02')
               up(0); sync(); ev(1, 330, 0); sync()
+          elif mode in ('hover',):
+              # A finger that travels without ever tapping: under touch
+              # exploration the system turns this into hover events.
+              y = int(h * 0.45)
+              x0, x1 = int(w * 0.75), int(w * 0.35)
+              ev(1, 330, 1)
+              down(0, 210, x0, y); sync()
+              for i in range(1, 16):
+                  move(0, int(x0 + (x1 - x0) * i / 15), y); sync(); L.append('sleep 0.03')
+              up(0); sync(); ev(1, 330, 0); sync()
           elif mode in ('twoleft', 'tworight'):
               # Two fingers travelling together. A multi-finger gesture does not
-              # depend on the touch exploration grant, so it should arrive even
-              # when single-finger exploration does not.
+              # depend on the touch exploration grant.
               ya, yb = int(h * 0.40), int(h * 0.60)
               x0 = int(w * 0.80) if mode == 'twoleft' else int(w * 0.20)
               x1 = int(w * 0.20) if mode == 'twoleft' else int(w * 0.80)
@@ -225,78 +181,161 @@ jobs:
               echo "gesture $name: no multitouch device found"
             fi
           }
-          # sendevent writes /dev/input/event*, which SELinux denies to the shell
-          # user (avc: denied write ... input_device). The shell was already
-          # rooted above, before any capture started.
-          echo "shell uid for the gesture phase: $(adb shell id -u | tr -d '\r')"
-          # Prove where the touch stops: capture the kernel-level events while a
-          # gesture is running, and the accessibility state in the same window.
+          state_tail() {
+            echo "--- last state lines ($1):"
+            grep -a 'STATE' out/logcat-tag.txt 2>/dev/null | tail -2
+          }
+          # ------------------------------------------------------------------
+          # CONTROL TEST, before the app under test is installed: the same raw
+          # sendevent swipe, handed to a different accessibility service. If
+          # that reader draws no focus either, the raw injection never reaches
+          # the accessibility pipeline and the app is not what is broken.
+          # ------------------------------------------------------------------
+          tb=$(adb shell cmd package query-services --brief -a android.accessibilityservice.AccessibilityService 2>/dev/null | tr -d '\r' | grep -i 'talkback' | head -1)
+          echo "control service: ${tb:-none}"
+          if [ -n "$tb" ]; then
+            adb logcat -c 2>/dev/null
+            adb shell settings put secure enabled_accessibility_services "$tb"
+            adb shell settings put secure accessibility_enabled 1
+            sleep 12
+            adb shell settings get secure enabled_accessibility_services > out/control-enabled.txt 2>&1
+            adb shell dumpsys accessibility > out/control-dumpsys.txt 2>&1
+            adb shell am start -a android.settings.SETTINGS > /dev/null 2>&1
+            sleep 4
+            adb exec-out screencap -p > out/shots/20-control-before-swipe.png
+            gesture hover hover
+            sleep 3
+            adb exec-out screencap -p > out/shots/21-control-after-hover.png
+            gesture left left
+            sleep 3
+            adb exec-out screencap -p > out/shots/22-control-after-left-swipe.png
+            gesture right right
+            sleep 3
+            adb exec-out screencap -p > out/shots/23-control-after-right-swipe.png
+            adb shell dumpsys accessibility > out/control-dumpsys-after-swipe.txt 2>&1
+            adb logcat -d -v threadtime > out/control-logcat.txt 2>&1
+            echo "control logcat: $(wc -l < out/control-logcat.txt) lines"
+            # Leave the control reader off again before the app phase.
+            adb shell settings put secure enabled_accessibility_services ""
+            adb shell settings put secure accessibility_enabled 0
+            sleep 3
+          else
+            echo "control test: no TalkBack on this image"
+            adb shell pm list packages > out/control-packages.txt 2>&1
+            adb shell cmd package query-services --brief -a android.accessibilityservice.AccessibilityService > out/control-a11y-services.txt 2>&1
+          fi
+          # ------------------------------------------------------------------
+          # The app under test: fresh install, service off, buffer cleared,
+          # service on, then wait for the connect line before anything else.
+          # ------------------------------------------------------------------
+          adb uninstall "$PACKAGE" > /tmp/uninstall.log 2>&1 || true
+          adb install -r emu/app.apk > /tmp/install.log 2>&1 || { tail -5 /tmp/install.log; fail "adb install failed"; }
+          pkg="$PACKAGE"
+          svc=$(adb shell cmd package query-services --brief -a android.accessibilityservice.AccessibilityService 2>/dev/null | tr -d '\r' | grep "^$pkg/" | head -1)
+          if [ -z "$svc" ]; then
+            # An accessibility service is a Service: never take an Activity here,
+            # which is what a plain component grep returns first.
+            svc=$(adb shell dumpsys package "$pkg" | tr -d '\r' | grep -oE "$pkg/[A-Za-z0-9_.]*Service" | head -1)
+          fi
+          [ -n "$svc" ] || fail "no accessibility service component found for the package"
+          echo "accessibility component resolved: $(echo "$svc" | sed 's#.*/##')"
+          for perm in $(adb shell dumpsys package "$pkg" | tr -d '\r' | grep -oE 'android\.permission\.[A-Z_]+' | sort -u); do
+            adb shell pm grant "$pkg" "$perm" > /dev/null 2>&1 || true
+          done
+          adb shell settings put secure enabled_accessibility_services ""
+          adb shell settings put secure accessibility_enabled 0
+          sleep 2
+          adb logcat -c 2>/dev/null
+          adb logcat -v threadtime > out/logcat-full.txt 2>&1 &
+          LOGCAT_PID=$!
+          if [ -n "$TAG" ]; then adb logcat -v threadtime -s "$TAG" > out/logcat-tag.txt 2>&1 & fi
+          LOG_START=$(date +%s)
+          # Grant touch exploration BEFORE the service connects, so the fresh
+          # connection reads granted=true from its first event.
+          adb shell settings put secure touch_exploration_granted_accessibility_services "$svc"
+          adb shell settings get secure touch_exploration_granted_accessibility_services > out/settings-te-granted-preconnect.txt 2>&1
+          adb shell settings put secure enabled_accessibility_services "$svc"
+          adb shell settings put secure accessibility_enabled 1
+          connected=0
+          for i in $(seq 1 45); do
+            if grep -aq 'CONNECT #' out/logcat-tag.txt 2>/dev/null; then connected=1; echo "CONNECT line after ${i} x 2s"; break; fi
+            sleep 2
+          done
+          [ "$connected" = "1" ] || echo "no CONNECT line appeared in 90 seconds"
+          grep -a 'CONNECT #\|FLAGS1\|FLAGS2\|TE_CHECK' out/logcat-tag.txt 2>/dev/null | head -6
+          # Never force-stop the package here: that marks it stopped and the
+          # system drops the accessibility service that was just enabled.
+          enabled=$(adb shell settings get secure enabled_accessibility_services | tr -d '\r')
+          case "$enabled" in
+            *"$svc"*) echo "PASS: the service is the enabled accessibility service" ;;
+            *) fail "the accessibility setting did not take" ;;
+          esac
+          sleep 30
+          adb shell dumpsys accessibility > out/a11y-dumpsys-30s.txt 2>&1
+          adb shell settings get secure touch_exploration_granted_accessibility_services > out/settings-te-granted-before.txt 2>&1
+          adb shell settings list secure > out/settings-secure-all.txt 2>&1
+          state_tail "after connect"
+          adb shell monkey -p "$pkg" -c android.intent.category.LAUNCHER 1 > /tmp/launch.log 2>&1 || fail "the app would not start"
+          sleep 5
+          adb exec-out screencap -p > out/shots/01-app-open.png
+          adb shell screenrecord --time-limit "${RECORD_SECONDS:-90}" --bit-rate 4000000 /sdcard/rec.mp4 > /tmp/rec.log 2>&1 &
+          REC_PID=$!
+          sleep 2
+          adb shell am start -a android.settings.SETTINGS > /dev/null 2>&1
+          sleep 3
+          adb exec-out screencap -p > out/shots/02-settings-open.png
+          # Kernel-level proof of the same touch: capture the input device while
+          # the gesture runs.
           adb shell getevent -lt /dev/input/event12 > out/getevent-during-gesture.txt 2>&1 &
           GEV_PID=$!
           sleep 1
+          # Step 3: a finger travelling over the screen, no tap.
+          gesture hover hover
+          sleep 3
+          adb exec-out screencap -p > out/shots/03-after-hover.png
+          state_tail "after hover"
           gesture left left
-          sleep 1
+          sleep 2
           kill $GEV_PID 2>/dev/null
+          adb exec-out screencap -p > out/shots/04-after-left-swipe.png
+          state_tail "after left swipe"
           adb shell dumpsys input > out/dumpsys-input-during.txt 2>&1
           adb shell dumpsys accessibility > out/a11y-dumpsys-during.txt 2>&1
           echo "kernel events captured: $(wc -l < out/getevent-during-gesture.txt) lines"
-          sleep 1
-          adb exec-out screencap -p > out/shots/03-after-left-swipe.png
-          adb shell settings get secure enabled_accessibility_services > out/settings-enabled-services.txt 2>&1
-          adb shell settings get secure touch_exploration_granted_accessibility_services > out/settings-touch-exploration-granted.txt 2>&1
-          grep -a 'OTHER_READER' out/logcat-tag.txt > out/other-reader.txt 2>&1 || true
+          # Step 4: a real tap on a list item, through InputManager.
+          adb shell input tap $((w/2)) $((h/4))
+          sleep 3
+          adb exec-out screencap -p > out/shots/05-after-tap.png
+          state_tail "after tap"
+          # Step 5: switch apps.
+          adb shell input keyevent KEYCODE_APP_SWITCH
+          sleep 3
+          adb exec-out screencap -p > out/shots/06-after-app-switch.png
+          state_tail "after app switch"
+          adb shell input keyevent KEYCODE_BACK
+          sleep 2
+          # Step 6: two fingers, left then right.
           gesture twoleft twoleft
-          sleep 2
+          sleep 3
           adb exec-out screencap -p > out/shots/11-after-two-finger-left.png
+          state_tail "after two finger left"
           gesture tworight tworight
-          sleep 2
+          sleep 3
           adb exec-out screencap -p > out/shots/12-after-two-finger-right.png
-          gesture right right
-          sleep 2
-          adb exec-out screencap -p > out/shots/04-after-right-swipe.png
-          gesture boundary right
-          sleep 2
-          adb exec-out screencap -p > out/shots/05-boundary-right-swipe.png
+          state_tail "after two finger right"
           gesture scrollup scrollup
           sleep 3
-          adb exec-out screencap -p > out/shots/06-after-two-finger-scroll.png
-          gesture scrolldown scrolldown
-          sleep 3
-          adb exec-out screencap -p > out/shots/07-after-two-finger-back.png
+          adb exec-out screencap -p > out/shots/07-after-two-finger-scroll.png
+          state_tail "after two finger up"
           # The other injection path, for comparison: InputManager, not the
           # input device node.
           adb shell input swipe $((w*4/5)) $((h/2)) $((w/5)) $((h/2)) 400
           sleep 2
           adb exec-out screencap -p > out/shots/08-after-input-swipe.png
-          # Second pass with every other accessibility service removed: if two
-          # readers both ask for touch exploration the framework feeds only one
-          # of them, and the app under test may be the one that loses.
-          adb shell settings put secure enabled_accessibility_services "$svc"
-          adb shell settings put secure accessibility_enabled 1
-          sleep 3
-          adb shell settings get secure enabled_accessibility_services > out/settings-enabled-services-only-app.txt 2>&1
-          adb shell dumpsys accessibility > out/a11y-dumpsys-only-app.txt 2>&1
-          gesture left left
-          sleep 2
-          adb exec-out screencap -p > out/shots/09-left-swipe-only-app.png
-          adb shell input swipe $((w*4/5)) $((h/2)) $((w/5)) $((h/2)) 400
-          sleep 2
-          adb exec-out screencap -p > out/shots/10-input-swipe-only-app.png
-          # The hypothesis to settle: the service is enabled and the system has
-          # touch exploration on, but this service may not be in the separate
-          # grant list. Put it there, rebind, and see whether a single-finger
-          # gesture starts arriving.
-          adb shell settings put secure touch_exploration_granted_accessibility_services "$svc"
-          sleep 2
-          adb shell settings get secure touch_exploration_granted_accessibility_services > out/settings-te-granted-after-put.txt 2>&1
-          adb shell settings put secure enabled_accessibility_services ""
-          sleep 2
-          adb shell settings put secure enabled_accessibility_services "$svc"
-          sleep 6
-          adb shell dumpsys accessibility > out/a11y-dumpsys-after-grant.txt 2>&1
-          gesture left left
-          sleep 3
-          adb exec-out screencap -p > out/shots/13-after-grant-left-swipe.png
+          state_tail "after input swipe"
+          adb shell settings get secure enabled_accessibility_services > out/settings-enabled-services.txt 2>&1
+          adb shell settings get secure touch_exploration_granted_accessibility_services > out/settings-touch-exploration-granted.txt 2>&1
+          grep -a 'OTHER_READER' out/logcat-tag.txt > out/other-reader.txt 2>&1 || true
           wait $REC_PID 2>/dev/null
           adb pull /sdcard/rec.mp4 out/rec.mp4 > /tmp/pull.log 2>&1
           elapsed=$(( $(date +%s) - LOG_START ))
@@ -310,17 +349,9 @@ jobs:
           echo "capture window: $(( $(date +%s) - LOG_START )) seconds"
           adb shell dumpsys accessibility > out/a11y-dumpsys-after.txt 2>&1
           adb shell dumpsys activity services "$pkg" > out/a11y-services-after.txt 2>&1
-          adb emu kill > /dev/null 2>&1
-          ls -la out out/shots | head -30
-          for f in out/logcat-tag.txt out/logcat-full.txt; do [ -s "$f" ] && echo "$f: $(wc -l < "$f") lines"; done
-          [ -s out/rec.mp4 ] && echo "recording: $(stat -c%s out/rec.mp4) bytes"
-          # Every line the app wrote, whatever tag it used: the tag filter can
-          # hide a new diagnostic that logs under a different tag.
-          grep -a 'Drishti' out/logcat-full.txt > out/logcat-drishti-any-tag.txt 2>&1 || true
-          echo "lines matching Drishti anywhere: $(wc -l < out/logcat-drishti-any-tag.txt)"
-          # The app's own files, straight off the rooted shell.
-          # The shell is root, so the app's own files are readable directly;
-          # run-as is not available for a release APK anyway.
+          # The app's own files, taken while the device is still up: the shell is
+          # root, so they are readable directly (run-as cannot read a release
+          # APK). This must happen before the emulator is killed.
           adb shell "ls -la /data/data/$pkg/" > out/app-files-list.txt 2>&1
           adb shell "ls -la /data/data/$pkg/files" > out/app-files-list-files.txt 2>&1
           for f in $(adb shell "ls /data/data/$pkg/files" 2>/dev/null | tr -d '\r'); do
@@ -328,6 +359,15 @@ jobs:
           done
           adb pull "/data/data/$pkg/files" out/appfiles > /tmp/apppull.log 2>&1 || true
           ls -la out/appfile-* 2>/dev/null | head -5
+          adb emu kill > /dev/null 2>&1
+          ls -la out out/shots | head -40
+          for f in out/logcat-tag.txt out/logcat-full.txt; do [ -s "$f" ] && echo "$f: $(wc -l < "$f") lines"; done
+          [ -s out/rec.mp4 ] && echo "recording: $(stat -c%s out/rec.mp4) bytes"
+          # Every line the app wrote, whatever tag it used: the tag filter can
+          # hide a new diagnostic that logs under a different tag.
+          grep -a 'Drishti' out/logcat-full.txt > out/logcat-drishti-any-tag.txt 2>&1 || true
+          echo "lines matching Drishti anywhere: $(wc -l < out/logcat-drishti-any-tag.txt)"
+          grep -a 'STATE' out/logcat-dump.txt | tail -3
           ( cd out && sha256sum $(find . -type f ! -name SHA256SUMS | sort) > SHA256SUMS )
           git fetch -q origin "+refs/heads/${OUT_BRANCH}:refs/remotes/origin/${OUT_BRANCH}" 2>/dev/null
           git checkout -q -B "$OUT_BRANCH" 2>/dev/null || git checkout -q -B "$OUT_BRANCH" HEAD
