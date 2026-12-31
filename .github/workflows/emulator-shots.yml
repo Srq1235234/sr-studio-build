@@ -1,0 +1,195 @@
+name: Emulator screenshots (private app)
+# Runs a private app on a KVM emulator and hands back a guided tour of
+# screenshots plus UI dumps, on a throwaway branch of the private repository.
+# Nothing derived from the private app appears in this public repository: the
+# workflow file carries no package name and no screen labels. Every parameter
+# and the tour script itself come from emu/ on the private branch the run names.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch in the private repository that holds emu/ (params.json, tour.json, optional app.apk and sample.pdf)"
+        required: true
+        default: "harness/shots-1"
+permissions:
+  contents: read
+jobs:
+  shots:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out the private repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: Srq1235234/Reshu-PDF-Reader
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.PRIVATE_REPO_SSH_KEY }}
+          persist-credentials: true
+      - name: Read the run parameters
+        run: |
+          set -e
+          [ -f emu/params.json ] || { echo "FAILED: no emu/params.json on this branch"; exit 1; }
+          python3 - <<'PY' >> "$GITHUB_ENV"
+          import json
+          p = json.load(open('emu/params.json'))
+          for key in ('package', 'out_branch', 'apk_url', 'lcd_w', 'lcd_h', 'density', 'sysimg'):
+              print("%s=%s" % (key.upper(), p.get(key, '')))
+          PY
+          ls -l emu/ || true
+      - name: Emulator and guided tour
+        run: |
+          set +e
+          fail() { echo "FAILED: $*"; exit 1; }
+          [ -e /dev/kvm ] || { echo "SKIPPED: no /dev/kvm on this runner"; exit 1; }
+          sudo chmod 666 /dev/kvm 2>/dev/null || true
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+          yes 2>/dev/null | sdkmanager --licenses > /tmp/licenses.log 2>&1
+          image="${SYSIMG:-system-images;android-34;google_apis;x86_64}"
+          sdkmanager --install "$image" > /tmp/sdk-install.log 2>&1 || fail "system image would not install"
+          echo "image: $image"
+          echo no | avdmanager create avd -n shots -k "$image" --force > /tmp/avd-create.log 2>&1 || fail "avdmanager create avd failed"
+          cfg=$(find "$HOME" -maxdepth 8 -name config.ini -path '*shots.avd*' 2>/dev/null | head -1)
+          [ -n "$cfg" ] || fail "no shots.avd/config.ini under HOME"
+          printf 'hw.lcd.width=%s\nhw.lcd.height=%s\nhw.lcd.density=%s\nhw.ramSize=2048\nhw.keyboard=yes\n' "${LCD_W:-1080}" "${LCD_H:-1920}" "${DENSITY:-420}" >> "$cfg"
+          export ANDROID_AVD_HOME="$(dirname "$(dirname "$cfg")")"
+          nohup emulator -avd shots -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot -accel on > /tmp/emu.log 2>&1 &
+          timeout 300 adb wait-for-device || { echo "FAILED: adb never saw a device"; tail -30 /tmp/emu.log; exit 1; }
+          booted=0
+          for i in $(seq 1 120); do
+            if [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; then booted=1; break; fi
+            sleep 2
+          done
+          [ "$booted" = "1" ] || { echo "FAILED: emulator did not boot"; tail -30 /tmp/emu.log; exit 1; }
+          adb root > /dev/null 2>&1 || true
+          adb wait-for-device
+          sleep 3
+          echo "booted: sdk $(adb shell getprop ro.build.version.sdk | tr -d '\r') screen $(adb shell wm size | tr -d '\r') density $(adb shell wm density | tr -d '\r')"
+          # Keep the status bar and the notification shade out of the frames.
+          adb shell settings put global policy_control immersive.full=* > /dev/null 2>&1 || true
+          adb shell settings put secure immersive_mode_confirmations confirmed > /dev/null 2>&1 || true
+          adb shell settings put system screen_off_timeout 1800000 > /dev/null 2>&1 || true
+          adb shell svc power stayon true > /dev/null 2>&1 || true
+          mkdir -p out/shots out/ui
+          apk=emu/app.apk
+          if [ -n "${APK_URL:-}" ]; then
+            echo "downloading $APK_URL"
+            curl -fsSL --max-time 600 -o /tmp/app.apk "$APK_URL" || fail "the APK download failed"
+            apk=/tmp/app.apk
+          fi
+          [ -f "$apk" ] || fail "no APK to install"
+          echo "APK: $(stat -c%s "$apk") bytes sha256 $(sha256sum "$apk" | cut -d' ' -f1)"
+          adb install -r "$apk" > /tmp/install.log 2>&1 || { tail -5 /tmp/install.log; fail "adb install failed"; }
+          if [ -f emu/sample.pdf ]; then
+            adb push emu/sample.pdf /sdcard/Download/sample.pdf > /tmp/push.log 2>&1 || true
+            adb shell am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file:///sdcard/Download/sample.pdf > /dev/null 2>&1 || true
+            echo "sample pdf pushed: $(adb shell ls -l /sdcard/Download/sample.pdf | tr -d '\r')"
+          fi
+          cat > /tmp/tour.py <<'PY'
+          import json, re, subprocess, sys, time
+
+          tour_path, outdir, pkg = sys.argv[1], sys.argv[2], sys.argv[3]
+          tour = json.load(open(tour_path))
+
+          def adb(*a, binary=False):
+              r = subprocess.run(['adb'] + list(a), capture_output=True)
+              return r.stdout if binary else r.stdout.decode('utf-8', 'replace')
+
+          def dump_ui():
+              adb('shell', 'uiautomator', 'dump', '/sdcard/ui.xml')
+              return adb('shell', 'cat', '/sdcard/ui.xml')
+
+          def find_point(xml, wanted, attr='text'):
+              best = None
+              for node in re.findall(r'<node[^>]*>', xml):
+                  m = re.search(attr + r'="([^"]*)"', node)
+                  if not m:
+                      continue
+                  label = m.group(1)
+                  if wanted.lower() in label.lower():
+                      b = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', node)
+                      if b:
+                          x1, y1, x2, y2 = map(int, b.groups())
+                          if x2 > x1 and y2 > y1:
+                              return ((x1 + x2) // 2, (y1 + y2) // 2), label
+              return best, None
+
+          def tap(x, y):
+              adb('shell', 'input', 'tap', str(x), str(y))
+
+          shot_no = 0
+          for step in tour:
+              kind = step.get('do')
+              name = step.get('name') or kind
+              print('--- step: %s' % name)
+              if kind == 'wait':
+                  time.sleep(float(step.get('s', 2)))
+              elif kind == 'launch':
+                  adb('shell', 'monkey', '-p', pkg, '-c', 'android.intent.category.LAUNCHER', '1')
+                  time.sleep(float(step.get('s', 4)))
+              elif kind == 'shot':
+                  shot_no += 1
+                  png = adb('exec-out', 'screencap', '-p', binary=True)
+                  open('%s/shots/%02d-%s.png' % (outdir, shot_no, name), 'wb').write(png)
+                  print('   shot %02d-%s.png %d bytes' % (shot_no, name, len(png)))
+                  time.sleep(float(step.get('settle', 1)))
+              elif kind == 'dump':
+                  xml = dump_ui()
+                  open('%s/ui/%s.xml' % (outdir, name), 'w').write(xml)
+                  labels = re.findall(r'(?:text|content-desc)="([^"]+)"', xml)
+                  print('   ui dump %s: %d nodes, labels: %s' % (name, len(re.findall(r'<node', xml)), ' | '.join(dict.fromkeys(labels))[:600]))
+              elif kind in ('tap_text', 'tap_desc'):
+                  attr = 'text' if kind == 'tap_text' else 'content-desc'
+                  wanted = [step.get('text', '')] + list(step.get('alt') or [])
+                  xml = dump_ui()
+                  hit = None
+                  for w in wanted:
+                      if not w:
+                          continue
+                      pt, label = find_point(xml, w, attr)
+                      if pt:
+                          hit = (pt, label)
+                          break
+                  if hit:
+                      tap(*hit[0])
+                      print('   tapped %r at %s' % (hit[1], hit[0]))
+                  else:
+                      print('   nothing matched %s' % wanted)
+                  time.sleep(float(step.get('s', 2)))
+              elif kind == 'tap_xy':
+                  tap(int(step['x']), int(step['y']))
+                  time.sleep(float(step.get('s', 2)))
+              elif kind == 'swipe':
+                  adb('shell', 'input', 'swipe', str(step['x1']), str(step['y1']), str(step['x2']), str(step['y2']), str(step.get('ms', 400)))
+                  time.sleep(float(step.get('s', 1)))
+              elif kind == 'key':
+                  adb('shell', 'input', 'keyevent', str(step['code']))
+                  time.sleep(float(step.get('s', 1)))
+              elif kind == 'openfile':
+                  adb('shell', 'am', 'start', '-a', 'android.intent.action.VIEW', '-d',
+                      'file:///sdcard/Download/sample.pdf', '-t', 'application/pdf')
+                  time.sleep(float(step.get('s', 5)))
+              else:
+                  print('   unknown step %r' % kind)
+          print('tour finished')
+          PY
+          [ -f emu/tour.json ] || fail "no emu/tour.json on this branch"
+          python3 /tmp/tour.py emu/tour.json out "$PACKAGE" || fail "the tour script stopped"
+          adb shell dumpsys window > out/window-state.txt 2>&1
+          adb shell dumpsys activity activities > out/activities.txt 2>&1
+          adb emu kill > /dev/null 2>&1
+          ls -la out/shots out/ui | head -40
+          ( cd out && sha256sum $(find . -type f ! -name SHA256SUMS | sort) > SHA256SUMS )
+          git fetch -q origin "+refs/heads/${OUT_BRANCH}:refs/remotes/origin/${OUT_BRANCH}" 2>/dev/null
+          git checkout -q -B "$OUT_BRANCH" 2>/dev/null || git checkout -q -B "$OUT_BRANCH" HEAD
+          mkdir -p shots-out
+          cp -r out/* shots-out/
+          git add -f shots-out
+          git -c user.name=harness -c user.email=harness@users.noreply.github.com commit -q -m "emulator screenshots: ${GITHUB_RUN_ID}"
+          git push -f origin "$OUT_BRANCH" 2>&1 | tail -3
+          echo "PUSHED: branch ${OUT_BRANCH}"
+      - name: Leave nothing behind (deliberate)
+        if: always()
+        run: |
+          echo "no artifact is uploaded from this public repository"
