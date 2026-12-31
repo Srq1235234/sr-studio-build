@@ -97,14 +97,16 @@ jobs:
           done
           adb shell settings put secure enabled_accessibility_services "$svc"
           adb shell settings put secure accessibility_enabled 1
-          sleep 2
-          adb shell am force-stop "$pkg"
-          sleep 1
+          # Never force-stop the package here: that marks it stopped and the
+          # system drops the accessibility service that was just enabled.
+          sleep 4
           enabled=$(adb shell settings get secure enabled_accessibility_services | tr -d '\r')
           case "$enabled" in
             *"$svc"*) echo "PASS: the service is the enabled accessibility service" ;;
-            *) fail "the accessibility setting did not take: $enabled" ;;
+            *) fail "the accessibility setting did not take" ;;
           esac
+          bound=$(adb shell dumpsys accessibility | tr -d '\r' | grep -A1 'Bound services' | tail -1)
+          echo "bound services after enable: ${bound:-none}"
           adb shell dumpsys accessibility > out/a11y-dumpsys.txt 2>&1
           adb shell dumpsys activity services "$pkg" > out/a11y-services.txt 2>&1
           adb logcat -c 2>/dev/null
