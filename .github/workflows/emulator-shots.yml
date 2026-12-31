@@ -143,11 +143,15 @@ jobs:
                   open('%s/ui/%s' % (outdir, step.get('file', 'shell.txt')), 'w').write(out)
                   print('   shell %r -> %d chars' % (step['cmd'], len(out)))
               elif kind == 'start':
-                  brief = adb('shell', 'cmd', 'package', 'resolve-activity', '--brief', pkg).strip().splitlines()
+                  brief = adb('shell', 'cmd', 'package', 'resolve-activity', '--brief',
+                              '-a', 'android.intent.action.MAIN',
+                              '-c', 'android.intent.category.LAUNCHER', pkg).strip().splitlines()
                   brief = brief[-1].strip() if brief else ''
                   print('   launcher activity: %s' % brief)
-                  if brief:
+                  if '/' in brief:
                       adb('shell', 'am', 'start', '-W', '-n', brief)
+                  else:
+                      adb('shell', 'monkey', '-p', pkg, '-c', 'android.intent.category.LAUNCHER', '1')
                   time.sleep(float(step.get('s', 8)))
               elif kind == 'wait_focus':
                   end = time.time() + float(step.get('timeout', 120))
