@@ -272,16 +272,56 @@ jobs:
             *"$svc"*) echo "PASS: the service is the enabled accessibility service" ;;
             *) fail "the accessibility setting did not take" ;;
           esac
-          sleep 30
           adb shell dumpsys accessibility > out/a11y-dumpsys-30s.txt 2>&1
           adb shell settings get secure enabled_accessibility_services > out/settings-enabled-after-on.txt 2>&1
           adb shell settings get secure touch_exploration_granted_accessibility_services > out/settings-te-granted-before.txt 2>&1
           adb shell settings list secure > out/settings-secure-all.txt 2>&1
           adb shell dumpsys window windows > out/window-windows-after-on.txt 2>&1
           state_tail "after connect"
-          adb shell monkey -p "$pkg" -c android.intent.category.LAUNCHER 1 > /tmp/launch.log 2>&1 || fail "the app would not start"
-          sleep 5
-          adb exec-out screencap -p > out/shots/01-app-open.png
+          # The app switches itself from the motion route to the hover route a
+          # few seconds after it connects, so the motion-route gestures have to
+          # happen now, straight away, with no waiting in between.
+          adb shell input keyevent KEYCODE_HOME
+          sleep 1
+          adb exec-out screencap -p > out/shots/02-home.png
+          adb shell screenrecord --time-limit "${RECORD_SECONDS:-90}" --bit-rate 4000000 /sdcard/rec.mp4 > /tmp/rec.log 2>&1 &
+          REC_PID=$!
+          adb shell getevent -lt /dev/input/event12 > out/getevent-during-gesture.txt 2>&1 &
+          GEV_PID=$!
+          gesture hover hover
+          adb exec-out screencap -p > out/shots/03a-hover-mot.png
+          state_tail "hover on the motion route"
+          gesture twoleft twoleft
+          sleep 1
+          adb exec-out screencap -p > out/shots/11-two-finger-left-mot.png
+          gesture tworight tworight
+          sleep 1
+          adb exec-out screencap -p > out/shots/12-two-finger-right-mot.png
+          kill $GEV_PID 2>/dev/null
+          state_tail "two finger on the motion route"
+          # Wait for the app's own switch to the hover route, then repeat the same
+          # gestures there.
+          switched=0
+          for i in $(seq 1 40); do
+            if grep -aq 'ROUTE switch' out/logcat-tag.txt 2>/dev/null; then switched=1; echo "ROUTE switch seen after ${i} x 2s"; break; fi
+            sleep 2
+          done
+          grep -a 'ROUTE switch\|FLAGS1' out/logcat-tag.txt | tail -4
+          gesture hover hover
+          adb exec-out screencap -p > out/shots/13a-hover-hov.png
+          state_tail "hover on the hover route"
+          gesture twoleft twoleft
+          sleep 1
+          adb exec-out screencap -p > out/shots/14-two-finger-left-hov.png
+          gesture tworight tworight
+          sleep 1
+          adb exec-out screencap -p > out/shots/15-two-finger-right-hov.png
+          state_tail "two finger on the hover route"
+          # And once more after asking for the motion route back by hand.
+          adb shell am broadcast -a org.srstudio.drishti2.ROUTE --ez motion true > /dev/null 2>&1
+          sleep 2
+          gesture hover hover
+          state_tail "hover after a manual switch back to motion"
           # Watch the app's own log for the exact moment it fails to get a root
           # node, and capture the window and accessibility state at that moment.
           roothit=0
@@ -299,55 +339,21 @@ jobs:
           else
             echo "no ROOT null line appeared in 60 seconds"
           fi
-          adb shell screenrecord --time-limit "${RECORD_SECONDS:-90}" --bit-rate 4000000 /sdcard/rec.mp4 > /tmp/rec.log 2>&1 &
-          REC_PID=$!
-          sleep 2
-          # Checklist step 2: home screen, one finger travelling, no tap.
-          adb shell input keyevent KEYCODE_HOME
-          sleep 3
-          adb exec-out screencap -p > out/shots/02-home.png
-          # Kernel-level proof of the same touch: capture the input device while
-          # the gesture runs.
-          adb shell getevent -lt /dev/input/event12 > out/getevent-during-gesture.txt 2>&1 &
-          GEV_PID=$!
-          sleep 1
-          gesture hover hover
-          adb exec-out screencap -p > out/shots/03a-hover-immediate.png
-          adb shell "grep 'ROOT' /data/data/$pkg/files/* 2>/dev/null | tail -3" > out/root-lines-after-hover.txt 2>&1
-          sleep 3
-          adb exec-out screencap -p > out/shots/03-after-hover.png
-          state_tail "after hover"
           # Checklist step 3: open Settings and try to read that screen.
           adb shell am start -a android.settings.SETTINGS > /dev/null 2>&1
-          sleep 4
+          sleep 3
           adb exec-out screencap -p > out/shots/03b-settings-open.png
-          adb shell "grep 'ROOT\|SAY' /data/data/$pkg/files/* 2>/dev/null | tail -5" > out/root-lines-settings.txt 2>&1
-          state_tail "after settings open"
           gesture left left
           sleep 2
-          kill $GEV_PID 2>/dev/null
           adb exec-out screencap -p > out/shots/04-after-left-swipe.png
-          state_tail "after left swipe"
+          state_tail "after settings swipe"
           adb shell dumpsys input > out/dumpsys-input-during.txt 2>&1
           adb shell dumpsys accessibility > out/a11y-dumpsys-during.txt 2>&1
           echo "kernel events captured: $(wc -l < out/getevent-during-gesture.txt) lines"
-          # Step 4: a real tap on a list item, through InputManager.
-          adb shell input tap $((w/2)) $((h/4))
-          sleep 3
-          adb exec-out screencap -p > out/shots/05-after-tap.png
-          state_tail "after tap"
-          # Step 5: switch apps.
-          adb shell input keyevent KEYCODE_APP_SWITCH
-          sleep 3
-          adb exec-out screencap -p > out/shots/06-after-app-switch.png
-          state_tail "after app switch"
-          adb shell input keyevent KEYCODE_BACK
-          sleep 2
-          # Step 6: two fingers, left then right.
           gesture twoleft twoleft
-          sleep 3
-          adb exec-out screencap -p > out/shots/11-after-two-finger-left.png
-          state_tail "after two finger left"
+          sleep 2
+          adb exec-out screencap -p > out/shots/16-two-finger-left-settings.png
+          state_tail "after two finger left in settings"
           gesture tworight tworight
           sleep 3
           adb exec-out screencap -p > out/shots/12-after-two-finger-right.png
