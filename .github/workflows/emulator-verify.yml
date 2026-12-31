@@ -202,8 +202,18 @@ jobs:
           adb wait-for-device
           sleep 3
           echo "shell uid after adb root: $(adb shell id -u | tr -d '\r')"
+          # Prove where the touch stops: capture the kernel-level events while a
+          # gesture is running, and the accessibility state in the same window.
+          adb shell getevent -lt /dev/input/event12 > out/getevent-during-gesture.txt 2>&1 &
+          GEV_PID=$!
+          sleep 1
           gesture left left
-          sleep 2
+          sleep 1
+          kill $GEV_PID 2>/dev/null
+          adb shell dumpsys input > out/dumpsys-input-during.txt 2>&1
+          adb shell dumpsys accessibility > out/a11y-dumpsys-during.txt 2>&1
+          echo "kernel events captured: $(wc -l < out/getevent-during-gesture.txt) lines"
+          sleep 1
           adb exec-out screencap -p > out/shots/03-after-left-swipe.png
           gesture right right
           sleep 2
@@ -217,6 +227,11 @@ jobs:
           gesture scrolldown scrolldown
           sleep 3
           adb exec-out screencap -p > out/shots/07-after-two-finger-back.png
+          # The other injection path, for comparison: InputManager, not the
+          # input device node.
+          adb shell input swipe $((w*4/5)) $((h/2)) $((w/5)) $((h/2)) 400
+          sleep 2
+          adb exec-out screencap -p > out/shots/08-after-input-swipe.png
           wait $REC_PID 2>/dev/null
           adb pull /sdcard/rec.mp4 out/rec.mp4 > /tmp/pull.log 2>&1
           kill $LOGCAT_PID 2>/dev/null
