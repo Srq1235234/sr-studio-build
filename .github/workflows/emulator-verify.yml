@@ -133,24 +133,36 @@ jobs:
           w, h = int(sys.argv[2]), int(sys.argv[3])
           listing = subprocess.run(['adb', 'shell', 'getevent', '-pl'], capture_output=True, text=True).stdout
           dev = None
+          maxx = maxy = None
           for block in re.split(r'\n(?=add device)', listing):
               if 'ABS_MT_POSITION_X' in block and 'ABS_MT_POSITION_Y' in block:
                   m = re.search(r'/dev/input/event\d+', block)
                   if m:
                       dev = m.group(0)
+                      mx = re.search(r'ABS_MT_POSITION_X\s*:\s*value -?\d+, min -?\d+, max (-?\d+)', block)
+                      my = re.search(r'ABS_MT_POSITION_Y\s*:\s*value -?\d+, min -?\d+, max (-?\d+)', block)
+                      maxx = int(mx.group(1)) if mx else None
+                      maxy = int(my.group(1)) if my else None
                       break
           if not dev:
               sys.exit(0)
           D = dev
+          # Touch axes are reported in the device's own range, not in screen
+          # pixels. Scale screen coordinates into that range or every event
+          # lands near the origin and no gesture is ever seen.
+          def sx(x):
+              return int(round(x * maxx / w)) if maxx and maxx > 0 else int(x)
+          def sy(y):
+              return int(round(y * maxy / h)) if maxy and maxy > 0 else int(y)
           L = []
           def ev(t, c, v):
               L.append(f'sendevent {D} {t} {c} {v}')
           def sync():
               ev(0, 0, 0)
           def down(slot, tid, x, y):
-              ev(3, 47, slot); ev(3, 57, tid); ev(3, 53, x); ev(3, 54, y); ev(3, 58, 60)
+              ev(3, 47, slot); ev(3, 57, tid); ev(3, 53, sx(x)); ev(3, 54, sy(y)); ev(3, 58, 60)
           def move(slot, x, y):
-              ev(3, 47, slot); ev(3, 53, x); ev(3, 54, y)
+              ev(3, 47, slot); ev(3, 53, sx(x)); ev(3, 54, sy(y))
           def up(slot):
               ev(3, 47, slot); ev(3, 57, -1)
           if mode in ('left', 'right'):
