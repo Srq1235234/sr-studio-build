@@ -119,6 +119,19 @@ jobs:
               adb('shell', 'input', 'tap', str(x), str(y))
 
           shot_no = 0
+          def wait_for(wanted, attr, timeout):
+              end = time.time() + timeout
+              while time.time() < end:
+                  xml = dump_ui()
+                  for w in wanted:
+                      if not w:
+                          continue
+                      pt, label = find_point(xml, w, attr)
+                      if pt:
+                          return pt, label, xml
+                  time.sleep(2)
+              return None, None, None
+
           for step in tour:
               kind = step.get('do')
               name = step.get('name') or kind
@@ -139,6 +152,14 @@ jobs:
                   open('%s/ui/%s.xml' % (outdir, name), 'w').write(xml)
                   labels = re.findall(r'(?:text|content-desc)="([^"]+)"', xml)
                   print('   ui dump %s: %d nodes, labels: %s' % (name, len(re.findall(r'<node', xml)), ' | '.join(dict.fromkeys(labels))[:600]))
+              elif kind in ('wait_text', 'wait_desc'):
+                  attr = 'text' if kind == 'wait_text' else 'content-desc'
+                  wanted = [step.get('text', '')] + list(step.get('alt') or [])
+                  pt, label, _ = wait_for(wanted, attr, float(step.get('timeout', 60)))
+                  if pt:
+                      print('   %r appeared at %s' % (label, pt))
+                  else:
+                      print('   nothing from %s appeared in %ss' % (wanted, step.get('timeout', 60)))
               elif kind in ('tap_text', 'tap_desc'):
                   attr = 'text' if kind == 'tap_text' else 'content-desc'
                   wanted = [step.get('text', '')] + list(step.get('alt') or [])
