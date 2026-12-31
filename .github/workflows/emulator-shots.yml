@@ -151,6 +151,26 @@ jobs:
               print('--- step: %s' % name)
               if kind == 'wait':
                   time.sleep(float(step.get('s', 2)))
+              elif kind == 'dismiss_all':
+                  # Walk through first-run gates: keep tapping whatever consent or
+                  # permission button is on screen until none is left.
+                  labels = step.get('labels') or ['Allow microphone', 'Allow notifications', 'While using the app', 'Allow',
+                                                  'No, do not send', 'Do not send', 'Don\u2019t allow', 'Continue',
+                                                  'Got it', 'Skip', 'Next', 'Not now']
+                  for attempt in range(int(step.get('max', 10))):
+                      xml = dump_ui()
+                      hit = None
+                      for w in labels:
+                          pt, label = find_point(xml, w, 'text')
+                          if pt:
+                              hit = (pt, label)
+                              break
+                      if not hit:
+                          print('   no gate left after %d taps' % attempt)
+                          break
+                      tap(*hit[0])
+                      print('   gate tapped: %r' % hit[1])
+                      time.sleep(float(step.get('s', 3)))
               elif kind == 'shell':
                   out = adb('shell', step['cmd'])
                   open('%s/ui/%s' % (outdir, step.get('file', 'shell.txt')), 'w').write(out)
