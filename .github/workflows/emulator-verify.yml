@@ -1,0 +1,190 @@
+name: Emulator verification (private app)
+# Runs a private app on a KVM emulator and hands the evidence back to the
+# private repository: logcat, screenshots and a screen recording, on a
+# throwaway branch. Nothing derived from the private app appears in this
+# public repository: the workflow file itself carries no package name, no
+# service name and no gesture script, only generic Android commands. Every
+# parameter comes from emu/params.json on the private branch that the run
+# names, and the evidence leaves as a commit in the private repository.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch in the private repository that holds emu/ (app.apk + params.json)"
+        required: true
+        default: "harness/emu-1"
+permissions:
+  contents: read
+env:
+  PRIVATE_REPO: Srq1235234/Reshu-PDF-Reader
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out the private repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: Srq1235234/Reshu-PDF-Reader
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.PRIVATE_REPO_SSH_KEY }}
+          persist-credentials: true
+      - name: Read the run parameters
+        run: |
+          set -e
+          [ -f emu/params.json ] || { echo "FAILED: no emu/params.json on this branch"; exit 1; }
+          [ -f emu/app.apk ] || { echo "FAILED: no emu/app.apk on this branch"; exit 1; }
+          python3 - <<'PY' >> "$GITHUB_ENV"
+          import json
+          p = json.load(open('emu/params.json'))
+          for key in ('package', 'out_branch', 'record_seconds', 'tag'):
+              print("%s=%s" % (key.upper(), p.get(key, '')))
+          PY
+          echo "APK: $(stat -c%s emu/app.apk) bytes sha256 $(sha256sum emu/app.apk | cut -d' ' -f1)"
+      - name: Emulator, gestures, logcat, recording
+        run: |
+          set +e
+          fail() { echo "FAILED: $*"; exit 1; }
+          if [ ! -e /dev/kvm ]; then echo "SKIPPED: no KVM on this runner"; exit 1; fi
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+          yes 2>/dev/null | sdkmanager --licenses > /tmp/licenses.log 2>&1
+          image=""
+          for candidate in "system-images;android-36;google_apis;x86_64" "system-images;android-35;google_apis;x86_64" "system-images;android-34;google_apis;x86_64"; do
+            if sdkmanager --list 2>/dev/null | grep -q "^ *${candidate}"; then
+              if sdkmanager --install "$candidate" > /tmp/sdk-install.log 2>&1; then image="$candidate"; break; fi
+            fi
+          done
+          [ -n "$image" ] || fail "no usable x86_64 system image could be installed"
+          echo "image: $image"
+          echo no | avdmanager create avd -n emu -k "$image" --force > /tmp/avd-create.log 2>&1 || fail "avdmanager create avd failed"
+          cfg=$(find "$HOME" -maxdepth 8 -name config.ini -path '*emu.avd*' 2>/dev/null | head -1)
+          [ -n "$cfg" ] || fail "no emu.avd/config.ini under HOME"
+          printf 'hw.lcd.width=720\nhw.lcd.height=1280\nhw.lcd.density=320\nhw.ramSize=2048\nhw.keyboard=yes\n' >> "$cfg"
+          export ANDROID_AVD_HOME="$(dirname "$(dirname "$cfg")")"
+          emulator -list-avds | grep -qx emu || fail "the emulator does not list the AVD"
+          nohup emulator -avd emu -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot -accel on > /tmp/emu.log 2>&1 &
+          timeout 300 adb wait-for-device || { echo "FAILED: adb never saw a device"; tail -30 /tmp/emu.log; exit 1; }
+          booted=0
+          for i in $(seq 1 120); do
+            if [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; then booted=1; break; fi
+            sleep 2
+          done
+          [ "$booted" = "1" ] || { echo "FAILED: emulator did not boot"; tail -30 /tmp/emu.log; exit 1; }
+          echo "booted: $(adb shell getprop ro.build.version.sdk | tr -d '\r') screen $(adb shell wm size | tr -d '\r')"
+          mkdir -p out/shots
+          adb install -r emu/app.apk > /tmp/install.log 2>&1 || { tail -5 /tmp/install.log; fail "adb install failed"; }
+          pkg="$PACKAGE"
+          svc=$(adb shell cmd package query-services --brief -a android.accessibilityservice.AccessibilityService 2>/dev/null | tr -d '\r' | grep "^$pkg/" | head -1)
+          if [ -z "$svc" ]; then
+            svc=$(adb shell dumpsys package "$pkg" | tr -d '\r' | grep -oE "$pkg/[A-Za-z0-9_.]+" | head -1)
+          fi
+          [ -n "$svc" ] || fail "no accessibility service component found for the package"
+          echo "accessibility component found: yes"
+          adb shell settings put secure enabled_accessibility_services "$svc"
+          adb shell settings put secure accessibility_enabled 1
+          sleep 3
+          adb shell dumpsys accessibility > out/a11y-dumpsys.txt 2>&1
+          adb shell dumpsys activity services "$pkg" > out/a11y-services.txt 2>&1
+          adb logcat -c 2>/dev/null
+          adb logcat -v threadtime > out/logcat-full.txt 2>&1 &
+          LOGCAT_PID=$!
+          if [ -n "$TAG" ]; then adb logcat -v threadtime -s "$TAG" > out/logcat-tag.txt 2>&1 & fi
+          adb shell monkey -p "$pkg" -c android.intent.category.LAUNCHER 1 > /tmp/launch.log 2>&1 || fail "the app would not start"
+          sleep 5
+          adb exec-out screencap -p > out/shots/01-app-open.png
+          adb shell screenrecord --time-limit "${RECORD_SECONDS:-90}" --bit-rate 4000000 /sdcard/rec.mp4 > /tmp/rec.log 2>&1 &
+          REC_PID=$!
+          sleep 2
+          adb shell am start -a android.settings.SETTINGS > /dev/null 2>&1
+          sleep 3
+          adb exec-out screencap -p > out/shots/02-settings-open.png
+          size=$(adb shell wm size | tr -d '\r' | sed 's/.*: //')
+          w=${size%x*}; h=${size#*x}
+          cx=$((w/2)); cy=$((h/2))
+          adb shell input swipe $((w*4/5)) $cy $((w/5)) $cy 400
+          sleep 2
+          adb exec-out screencap -p > out/shots/03-after-left-swipe.png
+          adb shell input swipe $((w/5)) $cy $((w*4/5)) $cy 400
+          sleep 2
+          adb exec-out screencap -p > out/shots/04-after-right-swipe.png
+          adb shell input swipe $((w/5)) $((h/3)) $((w*4/5)) $((h/3)) 400
+          sleep 2
+          adb exec-out screencap -p > out/shots/05-boundary-right-swipe.png
+          python3 - "$w" "$h" > /tmp/mt.sh <<'PY'
+          import subprocess, sys, re, time
+          w, h = int(sys.argv[1]), int(sys.argv[2])
+          listing = subprocess.run(['adb', 'shell', 'getevent', '-pl'], capture_output=True, text=True).stdout
+          blocks = re.split(r'\n(?=add device)', listing)
+          dev = None
+          for b in blocks:
+              if 'ABS_MT_POSITION_X' in b and 'ABS_MT_POSITION_Y' in b:
+                  m = re.search(r'/dev/input/event\d+', b)
+                  if m:
+                      dev = m.group(0)
+                      break
+          if not dev:
+              sys.exit(0)
+          x0, x1 = int(w*0.35), int(w*0.65)
+          y_start, y_end = int(h*0.75), int(h*0.30)
+          lines = []
+          lines.append(f'sendevent {dev} 3 47 0')
+          lines.append(f'sendevent {dev} 3 57 100')
+          lines.append(f'sendevent {dev} 3 53 {x0}')
+          lines.append(f'sendevent {dev} 3 54 {y_start}')
+          lines.append(f'sendevent {dev} 3 47 1')
+          lines.append(f'sendevent {dev} 3 57 101')
+          lines.append(f'sendevent {dev} 3 53 {x1}')
+          lines.append(f'sendevent {dev} 3 54 {y_start}')
+          lines.append(f'sendevent {dev} 0 0 0')
+          steps = 24
+          for i in range(1, steps + 1):
+              y = int(y_start + (y_end - y_start) * i / steps)
+              lines.append(f'sendevent {dev} 3 47 0')
+              lines.append(f'sendevent {dev} 3 54 {y}')
+              lines.append(f'sendevent {dev} 3 47 1')
+              lines.append(f'sendevent {dev} 3 54 {y}')
+              lines.append(f'sendevent {dev} 0 0 0')
+              lines.append('sleep 0.02')
+          lines.append(f'sendevent {dev} 3 47 0')
+          lines.append(f'sendevent {dev} 3 57 -1')
+          lines.append(f'sendevent {dev} 3 47 1')
+          lines.append(f'sendevent {dev} 3 57 -1')
+          lines.append(f'sendevent {dev} 0 0 0')
+          print('\n'.join(lines))
+          PY
+          if [ -s /tmp/mt.sh ]; then
+            adb shell sh -s < /tmp/mt.sh > /tmp/mt.log 2>&1
+            echo "two-finger scroll issued: $(wc -l < /tmp/mt.sh) events"
+          else
+            echo "two-finger scroll: no multitouch device found"
+          fi
+          sleep 3
+          adb exec-out screencap -p > out/shots/06-after-two-finger-scroll.png
+          adb shell input swipe $cx $((h*3/4)) $cx $((h/4)) 600
+          sleep 3
+          adb exec-out screencap -p > out/shots/07-after-single-swipe.png
+          wait $REC_PID 2>/dev/null
+          adb pull /sdcard/rec.mp4 out/rec.mp4 > /tmp/pull.log 2>&1
+          kill $LOGCAT_PID 2>/dev/null
+          sleep 1
+          adb shell dumpsys accessibility > out/a11y-dumpsys-after.txt 2>&1
+          adb shell dumpsys activity services "$pkg" > out/a11y-services-after.txt 2>&1
+          adb emu kill > /dev/null 2>&1
+          ls -la out out/shots | head -30
+          for f in out/logcat-tag.txt out/logcat-full.txt; do [ -s "$f" ] && echo "$f: $(wc -l < "$f") lines"; done
+          [ -s out/rec.mp4 ] && echo "recording: $(stat -c%s out/rec.mp4) bytes"
+          ( cd out && sha256sum $(find . -type f ! -name SHA256SUMS | sort) > SHA256SUMS )
+          git fetch -q origin "+refs/heads/${OUT_BRANCH}:refs/remotes/origin/${OUT_BRANCH}" 2>/dev/null
+          git checkout -q -B "$OUT_BRANCH" 2>/dev/null || git checkout -q -B "$OUT_BRANCH" HEAD
+          mkdir -p emu-out
+          cp -r out/* emu-out/
+          git add -f emu-out
+          git -c user.name=harness -c user.email=harness@users.noreply.github.com commit -q -m "emulator evidence: ${GITHUB_RUN_ID}"
+          git push -f origin "$OUT_BRANCH" 2>&1 | tail -3
+          echo "PUSHED: branch ${OUT_BRANCH}"
+      - name: Leave nothing behind (deliberate)
+        if: always()
+        run: |
+          echo "no artifact is uploaded from this public repository"
