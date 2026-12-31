@@ -45,7 +45,14 @@ jobs:
         run: |
           set +e
           fail() { echo "FAILED: $*"; exit 1; }
-          if [ ! -e /dev/kvm ]; then echo "SKIPPED: no KVM on this runner"; exit 1; fi
+          if [ ! -e /dev/kvm ]; then echo "SKIPPED: no /dev/kvm on this runner"; exit 1; fi
+          # The device node is there on this runner image but the job user cannot
+          # open it, which the emulator reports as "this user doesn't have
+          # permissions to use KVM". Fix the permission and prove acceleration.
+          sudo chmod 666 /dev/kvm 2>/dev/null || true
+          ls -l /dev/kvm
+          export PATH="$PATH:/usr/local/lib/android/sdk/emulator"
+          emulator -accel-check 2>&1 | head -5 || true
           export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           export ANDROID_SDK_ROOT="$ANDROID_HOME"
           export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
