@@ -86,13 +86,25 @@ jobs:
           pkg="$PACKAGE"
           svc=$(adb shell cmd package query-services --brief -a android.accessibilityservice.AccessibilityService 2>/dev/null | tr -d '\r' | grep "^$pkg/" | head -1)
           if [ -z "$svc" ]; then
-            svc=$(adb shell dumpsys package "$pkg" | tr -d '\r' | grep -oE "$pkg/[A-Za-z0-9_.]+" | head -1)
+            # An accessibility service is a Service: never take an Activity here,
+            # which is what a plain component grep returns first.
+            svc=$(adb shell dumpsys package "$pkg" | tr -d '\r' | grep -oE "$pkg/[A-Za-z0-9_.]*Service" | head -1)
           fi
           [ -n "$svc" ] || fail "no accessibility service component found for the package"
-          echo "accessibility component found: yes"
+          echo "accessibility component resolved: $(echo "$svc" | sed 's#.*/##')"
+          for perm in $(adb shell dumpsys package "$pkg" | tr -d '\r' | grep -oE 'android\.permission\.[A-Z_]+' | sort -u); do
+            adb shell pm grant "$pkg" "$perm" > /dev/null 2>&1 || true
+          done
           adb shell settings put secure enabled_accessibility_services "$svc"
           adb shell settings put secure accessibility_enabled 1
-          sleep 3
+          sleep 2
+          adb shell am force-stop "$pkg"
+          sleep 1
+          enabled=$(adb shell settings get secure enabled_accessibility_services | tr -d '\r')
+          case "$enabled" in
+            *"$svc"*) echo "PASS: the service is the enabled accessibility service" ;;
+            *) fail "the accessibility setting did not take: $enabled" ;;
+          esac
           adb shell dumpsys accessibility > out/a11y-dumpsys.txt 2>&1
           adb shell dumpsys activity services "$pkg" > out/a11y-services.txt 2>&1
           adb logcat -c 2>/dev/null
