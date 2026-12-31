@@ -95,6 +95,14 @@ jobs:
           for perm in $(adb shell dumpsys package "$pkg" | tr -d '\r' | grep -oE 'android\.permission\.[A-Z_]+' | sort -u); do
             adb shell pm grant "$pkg" "$perm" > /dev/null 2>&1 || true
           done
+          # The service logs its first line from the moment it connects, so the
+          # buffer is cleared and the capture starts BEFORE it is enabled, and it
+          # runs for minutes: a state line can be 20 seconds apart.
+          adb logcat -c 2>/dev/null
+          adb logcat -v threadtime > out/logcat-full.txt 2>&1 &
+          LOGCAT_PID=$!
+          if [ -n "$TAG" ]; then adb logcat -v threadtime -s "$TAG" > out/logcat-tag.txt 2>&1 & fi
+          LOG_START=$(date +%s)
           adb shell settings put secure enabled_accessibility_services "$svc"
           adb shell settings put secure accessibility_enabled 1
           # Never force-stop the package here: that marks it stopped and the
@@ -109,10 +117,6 @@ jobs:
           echo "bound services after enable: ${bound:-none}"
           adb shell dumpsys accessibility > out/a11y-dumpsys.txt 2>&1
           adb shell dumpsys activity services "$pkg" > out/a11y-services.txt 2>&1
-          adb logcat -c 2>/dev/null
-          adb logcat -v threadtime > out/logcat-full.txt 2>&1 &
-          LOGCAT_PID=$!
-          if [ -n "$TAG" ]; then adb logcat -v threadtime -s "$TAG" > out/logcat-tag.txt 2>&1 & fi
           adb shell monkey -p "$pkg" -c android.intent.category.LAUNCHER 1 > /tmp/launch.log 2>&1 || fail "the app would not start"
           sleep 5
           adb exec-out screencap -p > out/shots/01-app-open.png
@@ -251,14 +255,31 @@ jobs:
           adb exec-out screencap -p > out/shots/10-input-swipe-only-app.png
           wait $REC_PID 2>/dev/null
           adb pull /sdcard/rec.mp4 out/rec.mp4 > /tmp/pull.log 2>&1
+          elapsed=$(( $(date +%s) - LOG_START ))
+          if [ "$elapsed" -lt 200 ]; then
+            echo "holding the capture open: ${elapsed}s so far, waiting for 200s"
+            sleep $(( 200 - elapsed ))
+          fi
+          adb logcat -d -v threadtime > out/logcat-dump.txt 2>&1
           kill $LOGCAT_PID 2>/dev/null
           sleep 1
+          echo "capture window: $(( $(date +%s) - LOG_START )) seconds"
           adb shell dumpsys accessibility > out/a11y-dumpsys-after.txt 2>&1
           adb shell dumpsys activity services "$pkg" > out/a11y-services-after.txt 2>&1
           adb emu kill > /dev/null 2>&1
           ls -la out out/shots | head -30
           for f in out/logcat-tag.txt out/logcat-full.txt; do [ -s "$f" ] && echo "$f: $(wc -l < "$f") lines"; done
           [ -s out/rec.mp4 ] && echo "recording: $(stat -c%s out/rec.mp4) bytes"
+          # Every line the app wrote, whatever tag it used: the tag filter can
+          # hide a new diagnostic that logs under a different tag.
+          grep -a 'Drishti' out/logcat-full.txt > out/logcat-drishti-any-tag.txt 2>&1 || true
+          echo "lines matching Drishti anywhere: $(wc -l < out/logcat-drishti-any-tag.txt)"
+          # The app's own files, straight off the rooted shell.
+          adb shell "ls -la /data/data/$pkg/files" > out/app-files-list.txt 2>&1
+          for f in $(adb shell "ls /data/data/$pkg/files" 2>/dev/null | tr -d '\r'); do
+            adb exec-out "cat /data/data/$pkg/files/$f" > "out/appfile-$f" 2>/dev/null || true
+          done
+          ls -la out/appfile-* 2>/dev/null | head -5
           ( cd out && sha256sum $(find . -type f ! -name SHA256SUMS | sort) > SHA256SUMS )
           git fetch -q origin "+refs/heads/${OUT_BRANCH}:refs/remotes/origin/${OUT_BRANCH}" 2>/dev/null
           git checkout -q -B "$OUT_BRANCH" 2>/dev/null || git checkout -q -B "$OUT_BRANCH" HEAD
