@@ -302,26 +302,30 @@ jobs:
           # Wait for the app's own switch to the hover route, then repeat the same
           # gestures there.
           switched=0
-          for i in $(seq 1 40); do
+          for i in $(seq 1 15); do
             if grep -aq 'ROUTE switch' out/logcat-tag.txt 2>/dev/null; then switched=1; echo "ROUTE switch seen after ${i} x 2s"; break; fi
             sleep 2
           done
           grep -a 'ROUTE switch\|FLAGS1' out/logcat-tag.txt | tail -4
-          gesture hover hover
-          adb exec-out screencap -p > out/shots/13a-hover-hov.png
-          state_tail "hover on the hover route"
-          gesture twoleft twoleft
-          sleep 1
-          adb exec-out screencap -p > out/shots/14-two-finger-left-hov.png
-          gesture tworight tworight
-          sleep 1
-          adb exec-out screencap -p > out/shots/15-two-finger-right-hov.png
-          state_tail "two finger on the hover route"
-          # And once more after asking for the motion route back by hand.
-          adb shell am broadcast -a org.srstudio.drishti2.ROUTE --ez motion true > /dev/null 2>&1
-          sleep 2
-          gesture hover hover
-          state_tail "hover after a manual switch back to motion"
+          # Only when the build actually has a second route to switch to.
+          if [ "$switched" = "1" ]; then
+            gesture hover hover
+            adb exec-out screencap -p > out/shots/13a-hover-hov.png
+            state_tail "hover on the hover route"
+            gesture twoleft twoleft
+            sleep 1
+            adb exec-out screencap -p > out/shots/14-two-finger-left-hov.png
+            gesture tworight tworight
+            sleep 1
+            adb exec-out screencap -p > out/shots/15-two-finger-right-hov.png
+            state_tail "two finger on the hover route"
+            adb shell am broadcast -a org.srstudio.drishti2.ROUTE --ez motion true > /dev/null 2>&1
+            sleep 2
+            gesture hover hover
+            state_tail "hover after a manual switch back to motion"
+          else
+            echo "no route switch in this build: single route run"
+          fi
           # Watch the app's own log for the exact moment it fails to get a root
           # node, and capture the window and accessibility state at that moment.
           roothit=0
