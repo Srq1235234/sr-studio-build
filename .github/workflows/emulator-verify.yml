@@ -124,69 +124,80 @@ jobs:
           adb exec-out screencap -p > out/shots/02-settings-open.png
           size=$(adb shell wm size | tr -d '\r' | sed 's/.*: //')
           w=${size%x*}; h=${size#*x}
-          cx=$((w/2)); cy=$((h/2))
-          adb shell input swipe $((w*4/5)) $cy $((w/5)) $cy 400
-          sleep 2
-          adb exec-out screencap -p > out/shots/03-after-left-swipe.png
-          adb shell input swipe $((w/5)) $cy $((w*4/5)) $cy 400
-          sleep 2
-          adb exec-out screencap -p > out/shots/04-after-right-swipe.png
-          adb shell input swipe $((w/5)) $((h/3)) $((w*4/5)) $((h/3)) 400
-          sleep 2
-          adb exec-out screencap -p > out/shots/05-boundary-right-swipe.png
-          python3 - "$w" "$h" > /tmp/mt.sh <<'PY'
-          import subprocess, sys, re, time
-          w, h = int(sys.argv[1]), int(sys.argv[2])
+          # Gestures are injected as raw multitouch events. `adb shell input
+          # swipe` is not enough here: with touch exploration on, the system
+          # turns those into hover events and the service never sees a gesture.
+          cat > /tmp/gest.py <<'PY'
+          import subprocess, sys, re
+          mode = sys.argv[1]
+          w, h = int(sys.argv[2]), int(sys.argv[3])
           listing = subprocess.run(['adb', 'shell', 'getevent', '-pl'], capture_output=True, text=True).stdout
-          blocks = re.split(r'\n(?=add device)', listing)
           dev = None
-          for b in blocks:
-              if 'ABS_MT_POSITION_X' in b and 'ABS_MT_POSITION_Y' in b:
-                  m = re.search(r'/dev/input/event\d+', b)
+          for block in re.split(r'\n(?=add device)', listing):
+              if 'ABS_MT_POSITION_X' in block and 'ABS_MT_POSITION_Y' in block:
+                  m = re.search(r'/dev/input/event\d+', block)
                   if m:
                       dev = m.group(0)
                       break
           if not dev:
               sys.exit(0)
-          x0, x1 = int(w*0.35), int(w*0.65)
-          y_start, y_end = int(h*0.75), int(h*0.30)
-          lines = []
-          lines.append(f'sendevent {dev} 3 47 0')
-          lines.append(f'sendevent {dev} 3 57 100')
-          lines.append(f'sendevent {dev} 3 53 {x0}')
-          lines.append(f'sendevent {dev} 3 54 {y_start}')
-          lines.append(f'sendevent {dev} 3 47 1')
-          lines.append(f'sendevent {dev} 3 57 101')
-          lines.append(f'sendevent {dev} 3 53 {x1}')
-          lines.append(f'sendevent {dev} 3 54 {y_start}')
-          lines.append(f'sendevent {dev} 0 0 0')
-          steps = 24
-          for i in range(1, steps + 1):
-              y = int(y_start + (y_end - y_start) * i / steps)
-              lines.append(f'sendevent {dev} 3 47 0')
-              lines.append(f'sendevent {dev} 3 54 {y}')
-              lines.append(f'sendevent {dev} 3 47 1')
-              lines.append(f'sendevent {dev} 3 54 {y}')
-              lines.append(f'sendevent {dev} 0 0 0')
-              lines.append('sleep 0.02')
-          lines.append(f'sendevent {dev} 3 47 0')
-          lines.append(f'sendevent {dev} 3 57 -1')
-          lines.append(f'sendevent {dev} 3 47 1')
-          lines.append(f'sendevent {dev} 3 57 -1')
-          lines.append(f'sendevent {dev} 0 0 0')
-          print('\n'.join(lines))
+          D = dev
+          L = []
+          def ev(t, c, v):
+              L.append(f'sendevent {D} {t} {c} {v}')
+          def sync():
+              ev(0, 0, 0)
+          def down(slot, tid, x, y):
+              ev(3, 47, slot); ev(3, 57, tid); ev(3, 53, x); ev(3, 54, y); ev(3, 58, 60)
+          def move(slot, x, y):
+              ev(3, 47, slot); ev(3, 53, x); ev(3, 54, y)
+          def up(slot):
+              ev(3, 47, slot); ev(3, 57, -1)
+          if mode in ('left', 'right'):
+              y = int(h * 0.45)
+              x0 = int(w * 0.80) if mode == 'left' else int(w * 0.20)
+              x1 = int(w * 0.20) if mode == 'left' else int(w * 0.80)
+              ev(1, 330, 1)
+              down(0, 200, x0, y); sync()
+              for i in range(1, 21):
+                  move(0, int(x0 + (x1 - x0) * i / 20), y); sync(); L.append('sleep 0.02')
+              up(0); sync(); ev(1, 330, 0); sync()
+          elif mode in ('scrollup', 'scrolldown'):
+              xa, xb = int(w * 0.35), int(w * 0.65)
+              ya = int(h * 0.75) if mode == 'scrollup' else int(h * 0.30)
+              yb = int(h * 0.30) if mode == 'scrollup' else int(h * 0.75)
+              ev(1, 330, 1)
+              down(0, 300, xa, ya); down(1, 301, xb, ya); sync()
+              for i in range(1, 25):
+                  y = int(ya + (yb - ya) * i / 25)
+                  move(0, xa, y); move(1, xb, y); sync(); L.append('sleep 0.02')
+              up(0); up(1); sync(); ev(1, 330, 0); sync()
+          print('\n'.join(L))
           PY
-          if [ -s /tmp/mt.sh ]; then
-            adb shell sh -s < /tmp/mt.sh > /tmp/mt.log 2>&1
-            echo "two-finger scroll issued: $(wc -l < /tmp/mt.sh) events"
-          else
-            echo "two-finger scroll: no multitouch device found"
-          fi
+          gesture() {
+            name="$1"; shift
+            if python3 /tmp/gest.py "$@" "$w" "$h" > /tmp/g.sh 2>/dev/null && [ -s /tmp/g.sh ]; then
+              adb shell sh -s < /tmp/g.sh > /tmp/g.log 2>&1
+              echo "gesture $name issued: $(wc -l < /tmp/g.sh) events"
+            else
+              echo "gesture $name: no multitouch device found"
+            fi
+          }
+          gesture left left
+          sleep 2
+          adb exec-out screencap -p > out/shots/03-after-left-swipe.png
+          gesture right right
+          sleep 2
+          adb exec-out screencap -p > out/shots/04-after-right-swipe.png
+          gesture boundary right
+          sleep 2
+          adb exec-out screencap -p > out/shots/05-boundary-right-swipe.png
+          gesture scrollup scrollup
           sleep 3
           adb exec-out screencap -p > out/shots/06-after-two-finger-scroll.png
-          adb shell input swipe $cx $((h*3/4)) $cx $((h/4)) 600
+          gesture scrolldown scrolldown
           sleep 3
-          adb exec-out screencap -p > out/shots/07-after-single-swipe.png
+          adb exec-out screencap -p > out/shots/07-after-two-finger-back.png
           wait $REC_PID 2>/dev/null
           adb pull /sdcard/rec.mp4 out/rec.mp4 > /tmp/pull.log 2>&1
           kill $LOGCAT_PID 2>/dev/null
