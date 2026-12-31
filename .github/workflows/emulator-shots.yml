@@ -138,6 +138,31 @@ jobs:
               print('--- step: %s' % name)
               if kind == 'wait':
                   time.sleep(float(step.get('s', 2)))
+              elif kind == 'shell':
+                  out = adb('shell', step['cmd'])
+                  open('%s/ui/%s' % (outdir, step.get('file', 'shell.txt')), 'w').write(out)
+                  print('   shell %r -> %d chars' % (step['cmd'], len(out)))
+              elif kind == 'start':
+                  brief = adb('shell', 'cmd', 'package', 'resolve-activity', '--brief', pkg).strip().splitlines()
+                  brief = brief[-1].strip() if brief else ''
+                  print('   launcher activity: %s' % brief)
+                  if brief:
+                      adb('shell', 'am', 'start', '-W', '-n', brief)
+                  time.sleep(float(step.get('s', 8)))
+              elif kind == 'wait_focus':
+                  end = time.time() + float(step.get('timeout', 120))
+                  found = False
+                  while time.time() < end:
+                      out = adb('shell', 'dumpsys', 'window')
+                      for line in out.splitlines():
+                          if 'mCurrentFocus' in line and pkg in line:
+                              found = True
+                              break
+                      if found:
+                          break
+                      time.sleep(2)
+                  print('   app has focus: %s' % found)
+                  time.sleep(float(step.get('s', 3)))
               elif kind == 'wait_app':
                   end = time.time() + float(step.get('timeout', 180))
                   found = False
