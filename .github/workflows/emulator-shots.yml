@@ -138,6 +138,20 @@ jobs:
               print('--- step: %s' % name)
               if kind == 'wait':
                   time.sleep(float(step.get('s', 2)))
+              elif kind == 'wait_app':
+                  end = time.time() + float(step.get('timeout', 180))
+                  found = False
+                  while time.time() < end:
+                      out = adb('shell', 'dumpsys', 'activity', 'activities')
+                      for line in out.splitlines():
+                          if 'ResumedActivity' in line and pkg in line:
+                              found = True
+                              break
+                      if found:
+                          break
+                      time.sleep(3)
+                  print('   app resumed: %s' % found)
+                  time.sleep(float(step.get('s', 5)))
               elif kind == 'launch':
                   adb('shell', 'monkey', '-p', pkg, '-c', 'android.intent.category.LAUNCHER', '1')
                   time.sleep(float(step.get('s', 4)))
