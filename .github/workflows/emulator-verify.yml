@@ -245,6 +245,8 @@ jobs:
           adb shell settings put secure enabled_accessibility_services ""
           adb shell settings put secure accessibility_enabled 0
           sleep 2
+          adb shell settings get secure enabled_accessibility_services > out/settings-enabled-before-on.txt 2>&1
+          adb shell dumpsys accessibility > out/a11y-before-on.txt 2>&1
           adb logcat -c 2>/dev/null
           adb logcat -v threadtime > out/logcat-full.txt 2>&1 &
           LOGCAT_PID=$!
@@ -272,28 +274,55 @@ jobs:
           esac
           sleep 30
           adb shell dumpsys accessibility > out/a11y-dumpsys-30s.txt 2>&1
+          adb shell settings get secure enabled_accessibility_services > out/settings-enabled-after-on.txt 2>&1
           adb shell settings get secure touch_exploration_granted_accessibility_services > out/settings-te-granted-before.txt 2>&1
           adb shell settings list secure > out/settings-secure-all.txt 2>&1
+          adb shell dumpsys window windows > out/window-windows-after-on.txt 2>&1
           state_tail "after connect"
           adb shell monkey -p "$pkg" -c android.intent.category.LAUNCHER 1 > /tmp/launch.log 2>&1 || fail "the app would not start"
           sleep 5
           adb exec-out screencap -p > out/shots/01-app-open.png
+          # Watch the app's own log for the exact moment it fails to get a root
+          # node, and capture the window and accessibility state at that moment.
+          roothit=0
+          for i in $(seq 1 30); do
+            n=$(adb shell "grep -c 'ROOT null' /data/data/$pkg/files/*" 2>/dev/null | tr -d '\r' | head -1)
+            if [ -n "$n" ] && [ "$n" != "0" ]; then roothit=1; echo "ROOT null seen after ${i} x 2s"; break; fi
+            sleep 2
+          done
+          if [ "$roothit" = "1" ]; then
+            adb exec-out screencap -p > out/shots/30-at-root-null.png
+            adb shell dumpsys window windows > out/root-null-window-windows.txt 2>&1
+            adb shell dumpsys accessibility > out/root-null-a11y.txt 2>&1
+            adb shell dumpsys activity activities > out/root-null-activities.txt 2>&1
+            echo "captured at ROOT null: $(wc -l < out/root-null-window-windows.txt) window lines"
+          else
+            echo "no ROOT null line appeared in 60 seconds"
+          fi
           adb shell screenrecord --time-limit "${RECORD_SECONDS:-90}" --bit-rate 4000000 /sdcard/rec.mp4 > /tmp/rec.log 2>&1 &
           REC_PID=$!
           sleep 2
-          adb shell am start -a android.settings.SETTINGS > /dev/null 2>&1
+          # Checklist step 2: home screen, one finger travelling, no tap.
+          adb shell input keyevent KEYCODE_HOME
           sleep 3
-          adb exec-out screencap -p > out/shots/02-settings-open.png
+          adb exec-out screencap -p > out/shots/02-home.png
           # Kernel-level proof of the same touch: capture the input device while
           # the gesture runs.
           adb shell getevent -lt /dev/input/event12 > out/getevent-during-gesture.txt 2>&1 &
           GEV_PID=$!
           sleep 1
-          # Step 3: a finger travelling over the screen, no tap.
           gesture hover hover
+          adb exec-out screencap -p > out/shots/03a-hover-immediate.png
+          adb shell "grep 'ROOT' /data/data/$pkg/files/* 2>/dev/null | tail -3" > out/root-lines-after-hover.txt 2>&1
           sleep 3
           adb exec-out screencap -p > out/shots/03-after-hover.png
           state_tail "after hover"
+          # Checklist step 3: open Settings and try to read that screen.
+          adb shell am start -a android.settings.SETTINGS > /dev/null 2>&1
+          sleep 4
+          adb exec-out screencap -p > out/shots/03b-settings-open.png
+          adb shell "grep 'ROOT\|SAY' /data/data/$pkg/files/* 2>/dev/null | tail -5" > out/root-lines-settings.txt 2>&1
+          state_tail "after settings open"
           gesture left left
           sleep 2
           kill $GEV_PID 2>/dev/null
