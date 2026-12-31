@@ -51,10 +51,11 @@ jobs:
           export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
           yes 2>/dev/null | sdkmanager --licenses > /tmp/licenses.log 2>&1
           image=""
-          for candidate in "system-images;android-36;google_apis;x86_64" "system-images;android-35;google_apis;x86_64" "system-images;android-34;google_apis;x86_64"; do
-            if sdkmanager --list 2>/dev/null | grep -q "^ *${candidate}"; then
-              if sdkmanager --install "$candidate" > /tmp/sdk-install.log 2>&1; then image="$candidate"; break; fi
-            fi
+          # android-34 is the image this runner is known to accelerate; the newer
+          # x86_64 images boot here but refuse to start without hardware
+          # acceleration that the runner does not hand out.
+          for candidate in "system-images;android-34;google_apis;x86_64" "system-images;android-35;google_apis;x86_64" "system-images;android-36;google_apis;x86_64"; do
+            if sdkmanager --install "$candidate" > /tmp/sdk-install.log 2>&1; then image="$candidate"; break; fi
           done
           [ -n "$image" ] || fail "no usable x86_64 system image could be installed"
           echo "image: $image"
