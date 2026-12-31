@@ -195,6 +195,13 @@ jobs:
               echo "gesture $name: no multitouch device found"
             fi
           }
+          # sendevent writes /dev/input/event*, which SELinux denies to the shell
+          # user (avc: denied write ... input_device). adb root on this image
+          # gives the shell root, which may inject the events.
+          adb root > /dev/null 2>&1 || true
+          adb wait-for-device
+          sleep 3
+          echo "shell uid after adb root: $(adb shell id -u | tr -d '\r')"
           gesture left left
           sleep 2
           adb exec-out screencap -p > out/shots/03-after-left-swipe.png
