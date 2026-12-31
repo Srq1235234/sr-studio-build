@@ -291,6 +291,24 @@ jobs:
           gesture hover hover
           adb exec-out screencap -p > out/shots/03a-hover-mot.png
           state_tail "hover on the motion route"
+          # Ask the framework to rebuild its own touch exploration state: writing
+          # the grant setting alone may never reach the accessibility input
+          # filter, so toggle the system switch off and on again.
+          adb shell settings get secure touch_exploration_enabled > out/settings-te-enabled-before.txt 2>&1
+          adb shell settings put secure touch_exploration_enabled 0
+          sleep 2
+          adb shell settings put secure touch_exploration_enabled 1
+          sleep 2
+          adb shell settings get secure touch_exploration_enabled > out/settings-te-enabled-after.txt 2>&1
+          adb shell dumpsys accessibility > out/a11y-dumpsys-after-toggle.txt 2>&1
+          adb shell dumpsys input > out/dumpsys-input-after-toggle.txt 2>&1
+          grep -a -i 'touchExploration\|TouchExplorer\|touch exploration' out/a11y-dumpsys-after-toggle.txt > out/touch-exploration-lines.txt 2>&1 || true
+          grep -a -i 'TouchExplorer\|touchExploration\|mCurrentTouchExploration' out/dumpsys-input-after-toggle.txt > out/touch-exploration-input-lines.txt 2>&1 || true
+          echo "touch exploration lines: $(wc -l < out/touch-exploration-lines.txt) a11y, $(wc -l < out/touch-exploration-input-lines.txt) input"
+          state_tail "after the touch exploration toggle"
+          gesture hover hover
+          adb exec-out screencap -p > out/shots/03c-hover-after-toggle.png
+          state_tail "hover after the toggle"
           gesture twoleft twoleft
           sleep 1
           adb exec-out screencap -p > out/shots/11-two-finger-left-mot.png
