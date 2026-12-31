@@ -101,19 +101,32 @@ jobs:
               return adb('shell', 'cat', '/sdcard/ui.xml')
 
           def find_point(xml, wanted, attr='text'):
+              # An exact label on a clickable node wins; a paragraph that merely
+              # contains the words must never be tapped instead of the button.
               best = None
+              best_score = -1
               for node in re.findall(r'<node[^>]*>', xml):
                   m = re.search(attr + r'="([^"]*)"', node)
                   if not m:
                       continue
                   label = m.group(1)
-                  if wanted.lower() in label.lower():
-                      b = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', node)
-                      if b:
-                          x1, y1, x2, y2 = map(int, b.groups())
-                          if x2 > x1 and y2 > y1:
-                              return ((x1 + x2) // 2, (y1 + y2) // 2), label
-              return best, None
+                  if wanted.lower() not in label.lower():
+                      continue
+                  b = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', node)
+                  if not b:
+                      continue
+                  x1, y1, x2, y2 = map(int, b.groups())
+                  if x2 <= x1 or y2 <= y1:
+                      continue
+                  clickable = 'clickable="true"' in node
+                  exact = label.strip().lower() == wanted.strip().lower()
+                  score = (2 if exact else 0) + (1 if clickable else 0)
+                  if score > best_score:
+                      best_score = score
+                      best = (((x1 + x2) // 2, (y1 + y2) // 2), label)
+              if best:
+                  return best
+              return None, None
 
           def tap(x, y):
               adb('shell', 'input', 'tap', str(x), str(y))
