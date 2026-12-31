@@ -81,6 +81,13 @@ jobs:
           done
           [ "$booted" = "1" ] || { echo "FAILED: emulator did not boot"; tail -30 /tmp/emu.log; exit 1; }
           echo "booted: $(adb shell getprop ro.build.version.sdk | tr -d '\r') screen $(adb shell wm size | tr -d '\r')"
+          # Root the shell before anything else. `adb root` restarts adbd and
+          # drops every open adb stream, which is what cut an earlier capture off
+          # after 17 seconds: the streaming logcat died with the daemon.
+          adb root > /dev/null 2>&1 || true
+          adb wait-for-device
+          sleep 3
+          echo "shell uid before install: $(adb shell id -u | tr -d '\r')"
           mkdir -p out/shots
           adb install -r emu/app.apk > /tmp/install.log 2>&1 || { tail -5 /tmp/install.log; fail "adb install failed"; }
           pkg="$PACKAGE"
@@ -115,6 +122,12 @@ jobs:
           esac
           bound=$(adb shell dumpsys accessibility | tr -d '\r' | grep -A1 'Bound services' | tail -1)
           echo "bound services after enable: ${bound:-none}"
+          # Give the service time to write its own state lines before touching
+          # anything: its cadence is 4 seconds at first, then 20.
+          sleep 30
+          adb shell dumpsys accessibility > out/a11y-dumpsys-30s.txt 2>&1
+          adb shell settings get secure touch_exploration_granted_accessibility_services > out/settings-te-granted-before.txt 2>&1
+          adb shell settings list secure > out/settings-secure-all.txt 2>&1
           adb shell dumpsys accessibility > out/a11y-dumpsys.txt 2>&1
           adb shell dumpsys activity services "$pkg" > out/a11y-services.txt 2>&1
           adb shell monkey -p "$pkg" -c android.intent.category.LAUNCHER 1 > /tmp/launch.log 2>&1 || fail "the app would not start"
@@ -178,6 +191,19 @@ jobs:
               for i in range(1, 21):
                   move(0, int(x0 + (x1 - x0) * i / 20), y); sync(); L.append('sleep 0.02')
               up(0); sync(); ev(1, 330, 0); sync()
+          elif mode in ('twoleft', 'tworight'):
+              # Two fingers travelling together. A multi-finger gesture does not
+              # depend on the touch exploration grant, so it should arrive even
+              # when single-finger exploration does not.
+              ya, yb = int(h * 0.40), int(h * 0.60)
+              x0 = int(w * 0.80) if mode == 'twoleft' else int(w * 0.20)
+              x1 = int(w * 0.20) if mode == 'twoleft' else int(w * 0.80)
+              ev(1, 330, 1)
+              down(0, 400, x0, ya); down(1, 401, x0, yb); sync()
+              for i in range(1, 25):
+                  x = int(x0 + (x1 - x0) * i / 25)
+                  move(0, x, ya); move(1, x, yb); sync(); L.append('sleep 0.02')
+              up(0); up(1); sync(); ev(1, 330, 0); sync()
           elif mode in ('scrollup', 'scrolldown'):
               xa, xb = int(w * 0.35), int(w * 0.65)
               ya = int(h * 0.75) if mode == 'scrollup' else int(h * 0.30)
@@ -200,12 +226,9 @@ jobs:
             fi
           }
           # sendevent writes /dev/input/event*, which SELinux denies to the shell
-          # user (avc: denied write ... input_device). adb root on this image
-          # gives the shell root, which may inject the events.
-          adb root > /dev/null 2>&1 || true
-          adb wait-for-device
-          sleep 3
-          echo "shell uid after adb root: $(adb shell id -u | tr -d '\r')"
+          # user (avc: denied write ... input_device). The shell was already
+          # rooted above, before any capture started.
+          echo "shell uid for the gesture phase: $(adb shell id -u | tr -d '\r')"
           # Prove where the touch stops: capture the kernel-level events while a
           # gesture is running, and the accessibility state in the same window.
           adb shell getevent -lt /dev/input/event12 > out/getevent-during-gesture.txt 2>&1 &
@@ -222,6 +245,12 @@ jobs:
           adb shell settings get secure enabled_accessibility_services > out/settings-enabled-services.txt 2>&1
           adb shell settings get secure touch_exploration_granted_accessibility_services > out/settings-touch-exploration-granted.txt 2>&1
           grep -a 'OTHER_READER' out/logcat-tag.txt > out/other-reader.txt 2>&1 || true
+          gesture twoleft twoleft
+          sleep 2
+          adb exec-out screencap -p > out/shots/11-after-two-finger-left.png
+          gesture tworight tworight
+          sleep 2
+          adb exec-out screencap -p > out/shots/12-after-two-finger-right.png
           gesture right right
           sleep 2
           adb exec-out screencap -p > out/shots/04-after-right-swipe.png
@@ -253,12 +282,27 @@ jobs:
           adb shell input swipe $((w*4/5)) $((h/2)) $((w/5)) $((h/2)) 400
           sleep 2
           adb exec-out screencap -p > out/shots/10-input-swipe-only-app.png
+          # The hypothesis to settle: the service is enabled and the system has
+          # touch exploration on, but this service may not be in the separate
+          # grant list. Put it there, rebind, and see whether a single-finger
+          # gesture starts arriving.
+          adb shell settings put secure touch_exploration_granted_accessibility_services "$svc"
+          sleep 2
+          adb shell settings get secure touch_exploration_granted_accessibility_services > out/settings-te-granted-after-put.txt 2>&1
+          adb shell settings put secure enabled_accessibility_services ""
+          sleep 2
+          adb shell settings put secure enabled_accessibility_services "$svc"
+          sleep 6
+          adb shell dumpsys accessibility > out/a11y-dumpsys-after-grant.txt 2>&1
+          gesture left left
+          sleep 3
+          adb exec-out screencap -p > out/shots/13-after-grant-left-swipe.png
           wait $REC_PID 2>/dev/null
           adb pull /sdcard/rec.mp4 out/rec.mp4 > /tmp/pull.log 2>&1
           elapsed=$(( $(date +%s) - LOG_START ))
-          if [ "$elapsed" -lt 200 ]; then
-            echo "holding the capture open: ${elapsed}s so far, waiting for 200s"
-            sleep $(( 200 - elapsed ))
+          if [ "$elapsed" -lt 240 ]; then
+            echo "holding the capture open: ${elapsed}s so far, waiting for 240s"
+            sleep $(( 240 - elapsed ))
           fi
           adb logcat -d -v threadtime > out/logcat-dump.txt 2>&1
           kill $LOGCAT_PID 2>/dev/null
@@ -275,10 +319,14 @@ jobs:
           grep -a 'Drishti' out/logcat-full.txt > out/logcat-drishti-any-tag.txt 2>&1 || true
           echo "lines matching Drishti anywhere: $(wc -l < out/logcat-drishti-any-tag.txt)"
           # The app's own files, straight off the rooted shell.
-          adb shell "ls -la /data/data/$pkg/files" > out/app-files-list.txt 2>&1
+          # The shell is root, so the app's own files are readable directly;
+          # run-as is not available for a release APK anyway.
+          adb shell "ls -la /data/data/$pkg/" > out/app-files-list.txt 2>&1
+          adb shell "ls -la /data/data/$pkg/files" > out/app-files-list-files.txt 2>&1
           for f in $(adb shell "ls /data/data/$pkg/files" 2>/dev/null | tr -d '\r'); do
-            adb exec-out "cat /data/data/$pkg/files/$f" > "out/appfile-$f" 2>/dev/null || true
+            adb shell "cat /data/data/$pkg/files/$f" > "out/appfile-$f" 2>/dev/null || true
           done
+          adb pull "/data/data/$pkg/files" out/appfiles > /tmp/apppull.log 2>&1 || true
           ls -la out/appfile-* 2>/dev/null | head -5
           ( cd out && sha256sum $(find . -type f ! -name SHA256SUMS | sort) > SHA256SUMS )
           git fetch -q origin "+refs/heads/${OUT_BRANCH}:refs/remotes/origin/${OUT_BRANCH}" 2>/dev/null
