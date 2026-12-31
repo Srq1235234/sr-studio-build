@@ -37,7 +37,7 @@ jobs:
           python3 - <<'PY' >> "$GITHUB_ENV"
           import json
           p = json.load(open('emu/params.json'))
-          for key in ('package', 'out_branch', 'record_seconds', 'tag'):
+          for key in ('package', 'out_branch', 'record_seconds', 'tag', 'sysimg'):
               print("%s=%s" % (key.upper(), p.get(key, '')))
           PY
           echo "APK: $(stat -c%s emu/app.apk) bytes sha256 $(sha256sum emu/app.apk | cut -d' ' -f1)"
@@ -58,12 +58,20 @@ jobs:
           export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
           yes 2>/dev/null | sdkmanager --licenses > /tmp/licenses.log 2>&1
           image=""
+          # A run can pin the system image it wants (for a cross-version check);
+          # otherwise take the newest image this runner is known to accelerate.
+          if [ -n "${SYSIMG:-}" ]; then
+            if sdkmanager --install "$SYSIMG" > /tmp/sdk-install.log 2>&1; then image="$SYSIMG"; fi
+            echo "pinned image request: $SYSIMG -> ${image:-not installed}"
+          fi
           # android-34 is the image this runner is known to accelerate; the newer
           # x86_64 images boot here but refuse to start without hardware
           # acceleration that the runner does not hand out.
-          for candidate in "system-images;android-34;google_apis;x86_64" "system-images;android-35;google_apis;x86_64" "system-images;android-36;google_apis;x86_64"; do
-            if sdkmanager --install "$candidate" > /tmp/sdk-install.log 2>&1; then image="$candidate"; break; fi
-          done
+          if [ -z "$image" ]; then
+            for candidate in "system-images;android-34;google_apis;x86_64" "system-images;android-35;google_apis;x86_64" "system-images;android-36;google_apis;x86_64"; do
+              if sdkmanager --install "$candidate" > /tmp/sdk-install.log 2>&1; then image="$candidate"; break; fi
+            done
+          fi
           [ -n "$image" ] || fail "no usable x86_64 system image could be installed"
           echo "image: $image"
           echo no | avdmanager create avd -n emu -k "$image" --force > /tmp/avd-create.log 2>&1 || fail "avdmanager create avd failed"
