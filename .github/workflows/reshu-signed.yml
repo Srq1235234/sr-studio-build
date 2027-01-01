@@ -96,10 +96,18 @@ jobs:
           from_input="$(printf '%s' "${EXPECTED_INPUT:-}" | tr -d '[:space:]')"
           from_ref=$(printf '%s' "$ref" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
           from_file=""
+          file_code=""
           if [ -f ci/expected-version.txt ]; then
-            from_file=$(sed -n 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*\([0-9][0-9.]*\).*/\1/p' ci/expected-version.txt | head -1)
-            file_code=$(sed -n 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' ci/expected-version.txt | head -1)
+            # The file's first line is "<versionName> <versionCode>"; later lines
+            # are notes. A comment on line one once made the in-repo gate compare
+            # against '#', so this reads exactly what that gate reads.
+            from_file=$(awk 'NF && $1 !~ /^#/ {print $1; exit}' ci/expected-version.txt)
+            file_code=$(awk 'NF && $1 !~ /^#/ {print $2; exit}' ci/expected-version.txt)
             echo "ci/expected-version.txt says: ${from_file:-missing} / ${file_code:-missing}"
+            if [ -z "$from_file" ] || [ -z "$file_code" ]; then
+              echo "FAILED: ci/expected-version.txt line 1 must be '<versionName> <versionCode>'"
+              exit 1
+            fi
           fi
           ver="${from_input:-${from_ref:-$from_file}}"
           if [ -z "$ver" ]; then
