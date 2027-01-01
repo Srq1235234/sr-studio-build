@@ -84,9 +84,11 @@ jobs:
         # The bug this closes: a version bump that never reached the commit, so
         # 0.4.11 and 0.4.12 were handed over with 0.4.10 inside. A gate that reads
         # version.properties cannot see that, because it compares the tree with
-        # itself. This one reads the built APK and compares it with a name from
-        # outside the tree: the ref, the dispatch input, or ci/expected-version.txt.
-        # It never skips. No anchor, no build.
+        # itself. This reads the version out of the built APK and compares it with
+        # names from outside the tree: the dispatch input, the ref, and
+        # ci/expected-version.txt. It never skips. No anchor, no build.
+        # The reader is inline because this job checks out the private repository,
+        # not this one, so a script kept here would not be on disk at run time.
         env:
           RAW_REF: ${{ inputs.ref || github.ref_name }}
           EXPECTED_INPUT: ${{ inputs.expected_version }}
@@ -98,9 +100,7 @@ jobs:
           from_file=""
           file_code=""
           if [ -f ci/expected-version.txt ]; then
-            # The file's first line is "<versionName> <versionCode>"; later lines
-            # are notes. A comment on line one once made the in-repo gate compare
-            # against '#', so this reads exactly what that gate reads.
+            # Line one is "<versionName> <versionCode>"; later lines are notes.
             from_file=$(awk 'NF && $1 !~ /^#/ {print $1; exit}' ci/expected-version.txt)
             file_code=$(awk 'NF && $1 !~ /^#/ {print $2; exit}' ci/expected-version.txt)
             echo "ci/expected-version.txt says: ${from_file:-missing} / ${file_code:-missing}"
@@ -112,10 +112,9 @@ jobs:
           ver="${from_input:-${from_ref:-$from_file}}"
           if [ -z "$ver" ]; then
             echo "FAILED: version gate has no version to check against"
-            echo "ref '${ref}' carries no x.y.z, expected_version was empty and ci/expected-version.txt is missing or has no versionName"
+            echo "ref '${ref}' carries no x.y.z, expected_version was empty and ci/expected-version.txt is missing or unreadable"
             exit 1
           fi
-          # Three anchors, when the tree offers them, must agree with each other.
           for other in "$from_input" "$from_ref" "$from_file"; do
             if [ -n "$other" ] && [ "$other" != "$ver" ]; then
               echo "FAILED: the version anchors disagree: ${ver} against ${other}"
@@ -123,7 +122,8 @@ jobs:
               exit 1
             fi
           done
-          code=$(printf '%s' "$ver" | awk -F. '{printf "%d%02d%02d", $1, $2, $3}')
+          maj=${ver%%.*}; rest=${ver#*.}; min=${rest%%.*}; pat=${rest#*.}
+          code=$(( 10#$maj * 100000 + 10#$min * 1000 + 10#$pat ))
           if [ -n "$file_code" ] && [ "$file_code" != "$code" ]; then
             echo "FAILED: ci/expected-version.txt says versionCode ${file_code}, ${ver} means ${code}"
             exit 1
@@ -138,7 +138,51 @@ jobs:
           fi
           bad=0
           for apk in "${apks[@]}"; do
-            if ! got=$(python3 scripts/apk-version.py "$apk"); then
+            if ! got=$(python3 - "$apk" <<'PYPARSE'
+          import sys, zipfile, struct
+          zf = zipfile.ZipFile(sys.argv[1])
+          data = zf.read('AndroidManifest.xml')
+          pos, strs = 8, []
+          while pos < len(data):
+              t, hs, size = struct.unpack_from('<HHI', data, pos)
+              if t == 0x0001:
+                  cnt, styc, flags, sstart, systart = struct.unpack_from('<IIIII', data, pos + 8)
+                  utf8 = (flags & (1 << 8)) != 0
+                  offs = struct.unpack_from('<%dI' % cnt, data, pos + 28)
+                  base = pos + sstart
+                  for o in offs:
+                      p = base + o
+                      if utf8:
+                          l = data[p]; p += 1
+                          if l & 0x80: p += 1
+                          l2 = data[p]; p += 1
+                          if l2 & 0x80:
+                              l2 = ((l2 & 0x7f) << 8) | data[p]; p += 1
+                          strs.append(data[p:p + l2].decode('utf-8', 'replace'))
+                      else:
+                          l = struct.unpack_from('<H', data, p)[0]; p += 2
+                          strs.append(data[p:p + l * 2].decode('utf-16-le', 'replace'))
+                  break
+              pos += size
+          out, pos = {}, 8
+          while pos < len(data):
+              t, hs, size = struct.unpack_from('<HHI', data, pos)
+              if t == 0x0102:
+                  ns, name, astart, asize, acount = struct.unpack_from('<IIHHH', data, pos + 16)
+                  for i in range(acount):
+                      a = pos + 16 + astart + i * asize
+                      ans, aname, raw, asize2, r0, dtype, adata = struct.unpack_from('<IIIHBBI', data, a)
+                      if raw != 0xFFFFFFFF and raw < len(strs):
+                          val = strs[raw]
+                      elif dtype == 0x03 and adata < len(strs):
+                          val = strs[adata]
+                      else:
+                          val = str(adata)
+                      out.setdefault(strs[aname], val)
+              pos += size
+          print('versionName=%s versionCode=%s' % (out.get('versionName'), out.get('versionCode')))
+          PYPARSE
+            ); then
               echo "FAILED: could not read a version out of $(basename "$apk")"
               exit 1
             fi
