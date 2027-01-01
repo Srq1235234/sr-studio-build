@@ -73,6 +73,9 @@ jobs:
           adb shell svc power stayon true > /dev/null 2>&1 || true
           mkdir -p out/shots out/ui
           apk=emu/app.apk
+          if [ ! -f "$apk" ] && [ -f harness-out/emu-test.apk ]; then
+            apk=harness-out/emu-test.apk
+          fi
           if [ ! -f "$apk" ] && [ -f harness-out/app-release.apk ]; then
             # A branch that carries the app it was built for needs no second upload.
             apk=harness-out/app-release.apk
