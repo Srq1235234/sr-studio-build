@@ -21,6 +21,15 @@ on:
         description: "Ref in Srq1235234/Reshu-PDF-Reader to build"
         required: true
         default: "gate/testkey"
+      expected_version:
+        description: "Version this build must carry, x.y.z. Leave empty to take it from the ref name. The gate fails if neither yields one."
+        required: false
+        default: ""
+  # A build can also be started by pushing a branch whose name carries the ref:
+  # b/<ref>, e.g. b/build/0.4.9-signin builds build/0.4.9-signin. Nothing is
+  # merged anywhere; the branch only names the target.
+  push:
+    branches: ['b/**']
 permissions:
   contents: read
   actions: write
@@ -32,11 +41,16 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
+      - name: Resolve the ref to build
+        id: target
+        env:
+          RAW_REF: ${{ inputs.ref || github.ref_name }}
+        run: echo "ref=${RAW_REF#b/}" >> "$GITHUB_OUTPUT"
       - name: Check out the private repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: Srq1235234/Reshu-PDF-Reader
-          ref: ${{ inputs.ref }}
+          ref: ${{ steps.target.outputs.ref }}
           ssh-key: ${{ secrets.PRIVATE_REPO_SSH_KEY }}
           persist-credentials: true
       - name: JDK 17
@@ -66,6 +80,103 @@ jobs:
             cp /tmp/gate.log pdf-gate-reports/gate-stdout.log
             exit 1
           fi
+      - name: "Version gate: the APK must carry the version its ref names"
+        # The bug this closes: a version bump that never reached the commit, so
+        # 0.4.11 and 0.4.12 were handed over with 0.4.10 inside. A gate that reads
+        # version.properties cannot see that, because it compares the tree with
+        # itself. This one reads the built APK and compares it with a name from
+        # outside the tree: the ref, the dispatch input, or ci/expected-version.txt.
+        # It never skips. No anchor, no build.
+        env:
+          RAW_REF: ${{ inputs.ref || github.ref_name }}
+          EXPECTED_INPUT: ${{ inputs.expected_version }}
+        run: |
+          set -o pipefail
+          ref="${RAW_REF#b/}"
+          from_input="$(printf '%s' "${EXPECTED_INPUT:-}" | tr -d '[:space:]')"
+          from_ref=$(printf '%s' "$ref" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+          from_file=""
+          if [ -f ci/expected-version.txt ]; then
+            from_file=$(sed -n 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*\([0-9][0-9.]*\).*/\1/p' ci/expected-version.txt | head -1)
+            file_code=$(sed -n 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' ci/expected-version.txt | head -1)
+            echo "ci/expected-version.txt says: ${from_file:-missing} / ${file_code:-missing}"
+          fi
+          ver="${from_input:-${from_ref:-$from_file}}"
+          if [ -z "$ver" ]; then
+            echo "FAILED: version gate has no version to check against"
+            echo "ref '${ref}' carries no x.y.z, expected_version was empty and ci/expected-version.txt is missing or has no versionName"
+            exit 1
+          fi
+          # Three anchors, when the tree offers them, must agree with each other.
+          for other in "$from_input" "$from_ref" "$from_file"; do
+            if [ -n "$other" ] && [ "$other" != "$ver" ]; then
+              echo "FAILED: the version anchors disagree: ${ver} against ${other}"
+              echo "ref=${from_ref:-none} input=${from_input:-none} file=${from_file:-none}"
+              exit 1
+            fi
+          done
+          code=$(printf '%s' "$ver" | awk -F. '{printf "%d%02d%02d", $1, $2, $3}')
+          if [ -n "$file_code" ] && [ "$file_code" != "$code" ]; then
+            echo "FAILED: ci/expected-version.txt says versionCode ${file_code}, ${ver} means ${code}"
+            exit 1
+          fi
+          echo "version gate: this build must be ${ver} / ${code}"
+          shopt -s nullglob
+          apks=(pdf-apks/*.apk)
+          shopt -u nullglob
+          if [ ${#apks[@]} -eq 0 ]; then
+            echo "FAILED: version gate found no APK to check"
+            exit 1
+          fi
+          bad=0
+          for apk in "${apks[@]}"; do
+            if ! got=$(python3 scripts/apk-version.py "$apk"); then
+              echo "FAILED: could not read a version out of $(basename "$apk")"
+              exit 1
+            fi
+            echo "APK $(basename "$apk"): ${got}"
+            got_name=$(printf '%s' "$got" | sed -n 's/.*versionName=\([^ ]*\).*/\1/p')
+            got_code=$(printf '%s' "$got" | sed -n 's/.*versionCode=\([^ ]*\).*/\1/p')
+            if [ "$got_name" != "$ver" ] || [ "$got_code" != "$code" ]; then
+              echo "MISMATCH: $(basename "$apk") carries ${got_name} / ${got_code}, this build is ${ver} / ${code}"
+              bad=1
+            fi
+          done
+          if [ "$bad" != "0" ]; then
+            echo "FAILED: version gate (the APK does not carry the version its ref names)"
+            exit 1
+          fi
+          echo "PASS: version gate (every APK carries ${ver} / ${code})"
+      - name: Record the commit this build came from, and its distance from main
+        # Release notes must name the commit that was built, and the drift from
+        # main has to be visible rather than assumed. Only this branch is deepened,
+        # so the count is real without cloning the whole history.
+        env:
+          RAW_REF: ${{ inputs.ref || github.ref_name }}
+        run: |
+          ref="${RAW_REF#b/}"
+          sha=$(git rev-parse HEAD)
+          echo "built ref: ${ref}"
+          echo "built commit: ${sha}"
+          git fetch --quiet --depth=1 origin main 2>/dev/null || true
+          git fetch --quiet --deepen=300 origin "$ref" 2>/dev/null || git fetch --quiet --depth=300 origin "$ref" 2>/dev/null || true
+          if git rev-parse --verify -q origin/main >/dev/null && git rev-parse --verify -q FETCH_HEAD >/dev/null; then
+            ahead=$(git rev-list --count origin/main..FETCH_HEAD 2>/dev/null || echo "?")
+            behind=$(git rev-list --count FETCH_HEAD..origin/main 2>/dev/null || echo "?")
+            echo "main tip: $(git rev-parse origin/main)"
+            echo "ahead-of-main: ${ahead} commits"
+            echo "behind-main: ${behind} commits"
+            if git merge-base --is-ancestor origin/main FETCH_HEAD 2>/dev/null; then
+              echo "main-is-ancestor: yes"
+            else
+              echo "main-is-ancestor: no"
+            fi
+            if [ "${ahead}" != "0" ]; then
+              echo "DRIFT: this build is ${ahead} commits ahead of main; the release notes must carry that line"
+            fi
+          else
+            echo "ahead-of-main: could not be read"
+          fi
       - name: Hand the APKs to the private repository over SSH
         if: success()
         env:
@@ -89,12 +200,33 @@ jobs:
               keep+=("$apk")
             fi
           done
+          aabs=(pdf-apks/*.aab)
+          if [ ${#aabs[@]} -eq 0 ]; then
+            echo "NOTE: no .aab in this build; handing over APKs only"
+          else
+            for aab in "${aabs[@]}"; do
+              name=$(basename "$aab")
+              size=$(stat -c%s "$aab")
+              sha=$(sha256sum "$aab" | cut -d' ' -f1)
+              echo "AAB name: $name"
+              echo "AAB bytes: $size"
+              echo "AAB SHA-256: $sha"
+              if [ "$size" -gt "$APK_LIMIT_BYTES" ]; then
+                echo "SKIPPED: $name is over 90 MB, too large for the private git handoff"
+              else
+                keep+=("$aab")
+              fi
+            done
+          fi
           if [ ${#keep[@]} -eq 0 ]; then echo "SKIPPED: nothing within the size cap was published"; exit 0; fi
           branch="harness/apk-${RUN}"
           git checkout -q -b "$branch"
           mkdir -p harness-out
           cp "${keep[@]}" harness-out/
-          ( cd harness-out && sha256sum *.apk > SHA256SUMS )
+          if [ -f pdf-gate-reports/unit-test-counts.txt ]; then
+            cp pdf-gate-reports/unit-test-counts.txt harness-out/
+          fi
+          ( cd harness-out && sha256sum * > SHA256SUMS )
           git add -f harness-out
           if git diff --cached --name-only | grep -qv '^harness-out/'; then
             echo "FAILED: staged paths outside harness-out, refusing to push"
@@ -102,7 +234,7 @@ jobs:
             exit 1
           fi
           git -c user.name=harness -c user.email=harness@users.noreply.github.com \
-              commit -q -m "harness build ${RUN}: ${#keep[@]} APK(s)"
+              commit -q -m "harness build ${RUN}: ${#keep[@]} file(s) handed over"
           git push origin "$branch" 2>&1 | tail -4
           echo "PUSHED: branch ${branch} in ${PRIVATE_REPO}"
       - name: Hand the failure output to the private repository over SSH
